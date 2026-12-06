@@ -11,6 +11,8 @@ on:
       - "XLBackIconDetector.m"
       - "XLHIDSender.h"
       - "XLHIDSender.m"
+      - "XLSettingsOverlayView.h"
+      - "XLSettingsOverlayView.m"
       - "XingLanSwipe.plist"
       - "ControlCenterModule/**"
       - "Makefile"

@@ -4,12 +4,9 @@
 #import <time.h>
 #import "XLBackIconDetector.h"
 #import "XLHIDSender.h"
+#import "XLSettingsOverlayView.h"
 #import "XingLanSwipeShared.h"
 
-static const uint32_t XLMinimumDelay = 180;
-static const uint32_t XLMaximumDelay = 300;
-static const uint32_t XLBackMinimumDelay = 420;
-static const uint32_t XLBackMaximumDelay = 720;
 static const uint32_t XLConflictRetryDelay = 5;
 static const uint32_t XLDownSwipeProbabilityPercent = 8;
 static const CFTimeInterval XLGestureCooldown = 5.0;
@@ -19,22 +16,18 @@ static const double XLBackTapMinimumY = 0.942;
 static const double XLBackTapMaximumY = 0.982;
 static const double XLBackChevronThreshold = 0.62;
 
-// Novel (right-to-left page turn) cadence, in seconds.
-static const uint32_t XLNovelMinimumDelay = 6;
-static const uint32_t XLNovelMaximumDelay = 11;
-
-// Floating panel geometry, in points, tuned for the SE2 portrait screen. Four
-// stacked rows: video, novel, pause, close.
+// Floating panel geometry, in points, tuned for the SE2 portrait screen. Five
+// stacked rows: video, novel, settings, pause, close.
 static const CGFloat XLStatusButtonSize = 54.0;
 static const CGFloat XLStatusButtonLeading = 5.0;
 static const CGFloat XLStatusButtonCenterOffset = 54.0;
 static const CGFloat XLPanelWidth = 92.0;
-static const CGFloat XLPanelRowHeight = 40.0;
-static const CGFloat XLPanelHeight = 160.0;
+static const CGFloat XLPanelRowHeight = 38.0;
+static const CGFloat XLPanelHeight = 190.0;
 static const CGFloat XLPanelCornerRadius = 20.0;
 static const CGFloat XLPanelOverlap = 27.0;
 static const CGFloat XLPanelRowInset = 3.0;
-static const CGFloat XLPanelTitleFontSize = 17.0;
+static const CGFloat XLPanelTitleFontSize = 16.0;
 
 typedef NS_ENUM(NSInteger, XLMode) {
     XLModeSwipe = XLModeSwipeValue,
@@ -45,12 +38,21 @@ static dispatch_source_t xlTimer;
 static dispatch_source_t xlBackTimer;
 static dispatch_source_t xlPageTurnTimer;
 static XLMode xlMode = XLModeSwipe;
+static XLTimingConfig xlTimingConfig = {
+    .swipeMin = XLDefaultSwipeMinDelay,
+    .swipeMax = XLDefaultSwipeMaxDelay,
+    .backMin = XLDefaultBackMinDelay,
+    .backMax = XLDefaultBackMaxDelay,
+    .novelMin = XLDefaultNovelMinDelay,
+    .novelMax = XLDefaultNovelMaxDelay,
+};
 static XLBackIconDetector *xlBackIconDetector;
 static dispatch_queue_t xlImageMatchQueue;
 static XLHIDSender *xlSender;
 static BOOL xlControlEnabled = NO;
 static BOOL xlRunning = NO;
 static BOOL xlUserPaused = NO;
+static BOOL xlSettingsOpen = NO;
 static BOOL xlActionBusy = NO;
 static BOOL xlDeviceLocked = NO;
 static int xlLockStateToken = 0;
@@ -59,6 +61,7 @@ static CFTimeInterval xlLastGestureEndTime = 0.0;
 static CFTimeInterval xlNextBackCheckTime = 0.0;
 static UIWindow *xlStatusWindow;
 static UIView *xlOverlayRootView;
+static XLSettingsOverlayView *xlSettingsOverlay;
 static UIButton *xlHomeStatusButton;
 static UIView *xlActionPanel;
 static UIButton *xlPauseButton;
@@ -71,10 +74,16 @@ static void XLSetRunning(BOOL running);
 static void XLInstallStatusOverlay(BOOL allowScenelessFallback);
 static void XLSetActionMenuExpanded(BOOL expanded, BOOL animated);
 static void XLHandleStatusButtonTap(void);
+static void XLHandleSettingsButtonTap(void);
 static void XLHandlePauseButtonTap(void);
 static void XLHandleCloseButtonTap(void);
 static void XLHandleModeSwipeTap(void);
 static void XLHandleModeNovelTap(void);
+static void XLHideSettingsOverlay(void);
+
+static BOOL XLShouldBeRunning(void) {
+    return xlControlEnabled && !xlUserPaused && !xlDeviceLocked && !xlSettingsOpen;
+}
 
 static CFTimeInterval XLMonotonicNow(void) {
     return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000.0;
@@ -97,6 +106,10 @@ static CFTimeInterval XLMonotonicNow(void) {
 @implementation XLStatusOverlayController
 - (void)xlStatusTapped {
     XLHandleStatusButtonTap();
+}
+
+- (void)xlSettingsTapped {
+    XLHandleSettingsButtonTap();
 }
 
 - (void)xlPauseTapped {
@@ -394,8 +407,14 @@ static void XLScheduleSwipeAfterDelay(uint32_t delay) {
 }
 
 static void XLScheduleNext(void) {
-    uint32_t delay = XLMinimumDelay +
-        arc4random_uniform(XLMaximumDelay - XLMinimumDelay + 1);
+    uint32_t minDelay = xlTimingConfig.swipeMin;
+    uint32_t maxDelay = xlTimingConfig.swipeMax;
+    if (minDelay > maxDelay) {
+        uint32_t tmp = minDelay;
+        minDelay = maxDelay;
+        maxDelay = tmp;
+    }
+    uint32_t delay = minDelay + arc4random_uniform(maxDelay - minDelay + 1);
     XLScheduleSwipeAfterDelay(delay);
 }
 
@@ -414,8 +433,14 @@ static void XLScheduleBackSwipeAfterDelay(uint32_t delay) {
 }
 
 static void XLScheduleNextBackSwipe(void) {
-    uint32_t delay = XLBackMinimumDelay +
-        arc4random_uniform(XLBackMaximumDelay - XLBackMinimumDelay + 1);
+    uint32_t minDelay = xlTimingConfig.backMin;
+    uint32_t maxDelay = xlTimingConfig.backMax;
+    if (minDelay > maxDelay) {
+        uint32_t tmp = minDelay;
+        minDelay = maxDelay;
+        maxDelay = tmp;
+    }
+    uint32_t delay = minDelay + arc4random_uniform(maxDelay - minDelay + 1);
     XLScheduleBackSwipeAfterDelay(delay);
 }
 
@@ -440,8 +465,14 @@ static void XLSchedulePageTurnAfterDelay(uint32_t delay) {
 }
 
 static void XLScheduleNextPageTurn(void) {
-    uint32_t delay = XLNovelMinimumDelay +
-        arc4random_uniform(XLNovelMaximumDelay - XLNovelMinimumDelay + 1);
+    uint32_t minDelay = xlTimingConfig.novelMin;
+    uint32_t maxDelay = xlTimingConfig.novelMax;
+    if (minDelay > maxDelay) {
+        uint32_t tmp = minDelay;
+        minDelay = maxDelay;
+        maxDelay = tmp;
+    }
+    uint32_t delay = minDelay + arc4random_uniform(maxDelay - minDelay + 1);
     XLSchedulePageTurnAfterDelay(delay);
 }
 
@@ -503,6 +534,72 @@ static void XLWriteModePreference(XLMode mode) {
     if (value) CFRelease(value);
 }
 
+static uint32_t XLReadUInt32Preference(CFStringRef key, uint32_t defaultValue) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(key, CFSTR(XLPreferenceDomain));
+    uint32_t result = defaultValue;
+    if (value) {
+        if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            CFIndex number = 0;
+            if (CFNumberGetValue((CFNumberRef)value, kCFNumberCFIndexType, &number) &&
+                number >= (CFIndex)XLMinAllowedDelay &&
+                number <= (CFIndex)XLMaxAllowedDelay) {
+                result = (uint32_t)number;
+            }
+        }
+        CFRelease(value);
+    }
+    return result;
+}
+
+static void XLWriteUInt32Preference(CFStringRef key, uint32_t numberValue) {
+    CFIndex number = (CFIndex)numberValue;
+    CFNumberRef value = CFNumberCreate(kCFAllocatorDefault,
+                                       kCFNumberCFIndexType, &number);
+    CFPreferencesSetAppValue(key, value, CFSTR(XLPreferenceDomain));
+    if (value) CFRelease(value);
+}
+
+static void XLNormalizeTimingPair(uint32_t *minDelay, uint32_t *maxDelay) {
+    if (*minDelay < XLMinAllowedDelay) *minDelay = XLMinAllowedDelay;
+    if (*maxDelay < XLMinAllowedDelay) *maxDelay = XLMinAllowedDelay;
+    if (*minDelay > XLMaxAllowedDelay) *minDelay = XLMaxAllowedDelay;
+    if (*maxDelay > XLMaxAllowedDelay) *maxDelay = XLMaxAllowedDelay;
+    if (*minDelay > *maxDelay) {
+        uint32_t tmp = *minDelay;
+        *minDelay = *maxDelay;
+        *maxDelay = tmp;
+    }
+}
+
+static XLTimingConfig XLReadTimingPreferences(void) {
+    CFPreferencesAppSynchronize(CFSTR(XLPreferenceDomain));
+    XLTimingConfig config = {
+        .swipeMin = XLReadUInt32Preference(CFSTR(XLSwipeMinDelayPreferenceKey), XLDefaultSwipeMinDelay),
+        .swipeMax = XLReadUInt32Preference(CFSTR(XLSwipeMaxDelayPreferenceKey), XLDefaultSwipeMaxDelay),
+        .backMin = XLReadUInt32Preference(CFSTR(XLBackMinDelayPreferenceKey), XLDefaultBackMinDelay),
+        .backMax = XLReadUInt32Preference(CFSTR(XLBackMaxDelayPreferenceKey), XLDefaultBackMaxDelay),
+        .novelMin = XLReadUInt32Preference(CFSTR(XLNovelMinDelayPreferenceKey), XLDefaultNovelMinDelay),
+        .novelMax = XLReadUInt32Preference(CFSTR(XLNovelMaxDelayPreferenceKey), XLDefaultNovelMaxDelay),
+    };
+    XLNormalizeTimingPair(&config.swipeMin, &config.swipeMax);
+    XLNormalizeTimingPair(&config.backMin, &config.backMax);
+    XLNormalizeTimingPair(&config.novelMin, &config.novelMax);
+    return config;
+}
+
+static void XLWriteTimingPreferences(XLTimingConfig config) {
+    XLNormalizeTimingPair(&config.swipeMin, &config.swipeMax);
+    XLNormalizeTimingPair(&config.backMin, &config.backMax);
+    XLNormalizeTimingPair(&config.novelMin, &config.novelMax);
+    XLWriteUInt32Preference(CFSTR(XLSwipeMinDelayPreferenceKey), config.swipeMin);
+    XLWriteUInt32Preference(CFSTR(XLSwipeMaxDelayPreferenceKey), config.swipeMax);
+    XLWriteUInt32Preference(CFSTR(XLBackMinDelayPreferenceKey), config.backMin);
+    XLWriteUInt32Preference(CFSTR(XLBackMaxDelayPreferenceKey), config.backMax);
+    XLWriteUInt32Preference(CFSTR(XLNovelMinDelayPreferenceKey), config.novelMin);
+    XLWriteUInt32Preference(CFSTR(XLNovelMaxDelayPreferenceKey), config.novelMax);
+    CFPreferencesAppSynchronize(CFSTR(XLPreferenceDomain));
+}
+
 static void XLSetMode(XLMode mode) {
     if (!xlControlEnabled) return;
     if (xlMode == mode) {
@@ -555,10 +652,58 @@ static void XLHandleStatusButtonTap(void) {
     XLSetActionMenuExpanded(!xlActionMenuExpanded, YES);
 }
 
+static void XLHideSettingsOverlay(void) {
+    if (xlSettingsOverlay) {
+        xlSettingsOverlay.hidden = YES;
+        xlSettingsOverlay.userInteractionEnabled = NO;
+    }
+    if (xlSettingsOpen) {
+        xlSettingsOpen = NO;
+        XLSetRunning(XLShouldBeRunning());
+    }
+}
+
+static void XLHandleSettingsButtonTap(void) {
+    if (!xlControlEnabled || !xlOverlayRootView) return;
+    XLSetActionMenuExpanded(NO, YES);
+    xlSettingsOpen = YES;
+    XLSetRunning(NO);
+
+    if (!xlSettingsOverlay) {
+        xlSettingsOverlay = [[XLSettingsOverlayView alloc]
+            initWithConfig:xlTimingConfig
+                    onSave:^(XLTimingConfig config) {
+                        xlTimingConfig = config;
+                        XLWriteTimingPreferences(config);
+                        NSLog(@"[XingLanSwipe] timing updated swipe=%u-%u back=%u-%u novel=%u-%u",
+                              config.swipeMin, config.swipeMax,
+                              config.backMin, config.backMax,
+                              config.novelMin, config.novelMax);
+                        XLHideSettingsOverlay();
+                    }
+                  onCancel:^{
+                      XLHideSettingsOverlay();
+                  }];
+        [xlOverlayRootView addSubview:xlSettingsOverlay];
+        [NSLayoutConstraint activateConstraints:@[
+            [xlSettingsOverlay.leadingAnchor constraintEqualToAnchor:xlOverlayRootView.leadingAnchor],
+            [xlSettingsOverlay.trailingAnchor constraintEqualToAnchor:xlOverlayRootView.trailingAnchor],
+            [xlSettingsOverlay.topAnchor constraintEqualToAnchor:xlOverlayRootView.topAnchor],
+            [xlSettingsOverlay.bottomAnchor constraintEqualToAnchor:xlOverlayRootView.bottomAnchor],
+        ]];
+    } else {
+        [xlSettingsOverlay loadConfig:xlTimingConfig];
+    }
+
+    [xlOverlayRootView bringSubviewToFront:xlSettingsOverlay];
+    xlSettingsOverlay.hidden = NO;
+    xlSettingsOverlay.userInteractionEnabled = YES;
+}
+
 static void XLHandlePauseButtonTap(void) {
     if (!xlControlEnabled) return;
     xlUserPaused = !xlUserPaused;
-    XLSetRunning(xlControlEnabled && !xlUserPaused && !xlDeviceLocked);
+    XLSetRunning(XLShouldBeRunning());
     XLSetActionMenuExpanded(NO, YES);
 }
 
@@ -566,6 +711,7 @@ static void XLHandleCloseButtonTap(void) {
     if (!xlControlEnabled) return;
     xlUserPaused = NO;
     xlControlEnabled = NO;
+    XLHideSettingsOverlay();
     XLWriteRunningPreference(NO);
     XLSetRunning(NO);
     CFNotificationCenterPostNotification(
@@ -661,9 +807,9 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [UIColor colorWithRed:1.0 green:0.70 blue:0.72 alpha:1.0];
     UIColor *dividerColor = [UIColor colorWithWhite:1.0 alpha:0.22];
 
-    // Four stacked rows, top to bottom: video, novel, pause, close. The two mode
-    // rows share one highlight block so the active mode stands out, while the
-    // two action rows carry no highlight at all.
+    // Five stacked rows, top to bottom: video, novel, settings, pause, close.
+    // The two mode rows share one highlight block so the active mode stands
+    // out, while the three action rows carry no highlight at all.
     UIButton *modeSwipeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     modeSwipeButton.translatesAutoresizingMaskIntoConstraints = NO;
     [modeSwipeButton setTitle:@"视频" forState:UIControlStateNormal];
@@ -688,6 +834,17 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     modeNovelButton.layer.cornerRadius = 10.0;
     modeNovelButton.clipsToBounds = YES;
 
+    UIButton *settingsButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    settingsButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [settingsButton setTitle:@"设置" forState:UIControlStateNormal];
+    [settingsButton setTitleColor:[UIColor colorWithRed:0.45 green:0.78 blue:1.0 alpha:1.0]
+                         forState:UIControlStateNormal];
+    settingsButton.titleLabel.font =
+        [UIFont boldSystemFontOfSize:XLPanelTitleFontSize];
+    [settingsButton addTarget:controller
+                       action:@selector(xlSettingsTapped)
+             forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *pauseButton = [UIButton buttonWithType:UIButtonTypeCustom];
     pauseButton.translatesAutoresizingMaskIntoConstraints = NO;
     [pauseButton setTitle:@"暂停" forState:UIControlStateNormal];
@@ -710,23 +867,28 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
 
     // Thin separators between rows. The one between the mode rows and the
     // action rows is heavier so the two groups read as different kinds of
-    // control. All three straddle a row boundary rather than consuming space.
+    // control. All four straddle a row boundary rather than consuming space.
     UIView *dividerModeNovel = [UIView new];
     dividerModeNovel.translatesAutoresizingMaskIntoConstraints = NO;
     dividerModeNovel.backgroundColor = dividerColor;
     UIView *dividerGroup = [UIView new];
     dividerGroup.translatesAutoresizingMaskIntoConstraints = NO;
     dividerGroup.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.38];
+    UIView *dividerSettingsPause = [UIView new];
+    dividerSettingsPause.translatesAutoresizingMaskIntoConstraints = NO;
+    dividerSettingsPause.backgroundColor = dividerColor;
     UIView *dividerPauseClose = [UIView new];
     dividerPauseClose.translatesAutoresizingMaskIntoConstraints = NO;
     dividerPauseClose.backgroundColor = dividerColor;
 
     [actionPanel addSubview:modeSwipeButton];
     [actionPanel addSubview:modeNovelButton];
+    [actionPanel addSubview:settingsButton];
     [actionPanel addSubview:pauseButton];
     [actionPanel addSubview:closeButton];
     [actionPanel addSubview:dividerModeNovel];
     [actionPanel addSubview:dividerGroup];
+    [actionPanel addSubview:dividerSettingsPause];
     [actionPanel addSubview:dividerPauseClose];
     [controller.view addSubview:actionPanel];
 
@@ -767,7 +929,7 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         panelWidth,
         [actionPanel.heightAnchor constraintEqualToConstant:XLPanelHeight],
 
-        // Rows sit at fixed offsets so the four rows plus the separators, which
+        // Rows sit at fixed offsets so the five rows plus the separators, which
         // straddle the boundaries, total exactly XLPanelHeight.
         [modeSwipeButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                       constant:cellLeading],
@@ -782,17 +944,24 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [modeNovelButton.widthAnchor constraintEqualToConstant:cellWidth],
         [modeNovelButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
+        [settingsButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
+                                                     constant:cellLeading],
+        [settingsButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
+                                                 constant:2.0 * XLPanelRowHeight],
+        [settingsButton.widthAnchor constraintEqualToConstant:cellWidth],
+        [settingsButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
+
         [pauseButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                   constant:cellLeading],
         [pauseButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                              constant:2.0 * XLPanelRowHeight],
+                                              constant:3.0 * XLPanelRowHeight],
         [pauseButton.widthAnchor constraintEqualToConstant:cellWidth],
         [pauseButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
         [closeButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                   constant:cellLeading],
         [closeButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                              constant:3.0 * XLPanelRowHeight],
+                                              constant:4.0 * XLPanelRowHeight],
         [closeButton.widthAnchor constraintEqualToConstant:cellWidth],
         [closeButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
@@ -810,10 +979,17 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [dividerGroup.widthAnchor constraintEqualToConstant:rowWidth],
         [dividerGroup.heightAnchor constraintEqualToConstant:1.0],
 
+        [dividerSettingsPause.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
+                                                           constant:XLPanelOverlap],
+        [dividerSettingsPause.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
+                                                       constant:3.0 * XLPanelRowHeight - 0.5],
+        [dividerSettingsPause.widthAnchor constraintEqualToConstant:rowWidth],
+        [dividerSettingsPause.heightAnchor constraintEqualToConstant:1.0],
+
         [dividerPauseClose.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                         constant:XLPanelOverlap],
         [dividerPauseClose.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                                    constant:3.0 * XLPanelRowHeight - 0.5],
+                                                    constant:4.0 * XLPanelRowHeight - 0.5],
         [dividerPauseClose.widthAnchor constraintEqualToConstant:rowWidth],
         [dividerPauseClose.heightAnchor constraintEqualToConstant:1.0],
     ]];
@@ -838,7 +1014,7 @@ static void XLRegisterLockStateObserver(void) {
             uint64_t state = 0;
             if (notify_get_state(token, &state) != NOTIFY_STATUS_OK) return;
             xlDeviceLocked = state != 0;
-            XLSetRunning(xlControlEnabled && !xlUserPaused && !xlDeviceLocked);
+            XLSetRunning(XLShouldBeRunning());
         });
     if (status != NOTIFY_STATUS_OK) {
         xlLockStateToken = 0;
@@ -861,8 +1037,9 @@ static void XLControlCenterStateCallback(CFNotificationCenterRef center, void *o
     dispatch_async(dispatch_get_main_queue(), ^{
         xlUserPaused = NO;
         xlControlEnabled = requestedRunning;
+        if (!requestedRunning) XLHideSettingsOverlay();
         XLInstallStatusOverlay(YES);
-        XLSetRunning(requestedRunning && !xlDeviceLocked);
+        XLSetRunning(XLShouldBeRunning());
     });
 }
 
@@ -879,6 +1056,7 @@ static void XingLanSwipeInit(void) {
                     DISPATCH_QUEUE_SERIAL);
                 xlControlEnabled = XLReadRunningPreference();
                 xlMode = XLReadModePreference();
+                xlTimingConfig = XLReadTimingPreferences();
                 XLRegisterLockStateObserver();
                 XLInstallStatusOverlay(NO);
                 NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -901,7 +1079,7 @@ static void XingLanSwipeInit(void) {
                                dispatch_get_main_queue(), ^{
                     XLInstallStatusOverlay(YES);
                 });
-                XLSetRunning(xlControlEnabled && !xlUserPaused && !xlDeviceLocked);
+                XLSetRunning(XLShouldBeRunning());
                 CFNotificationCenterAddObserver(
                     CFNotificationCenterGetDarwinNotifyCenter(),
                     NULL, XLControlCenterStateCallback,
