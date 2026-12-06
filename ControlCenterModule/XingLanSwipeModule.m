@@ -3,6 +3,7 @@
 #import "../XingLanSwipeShared.h"
 
 static BOOL XLReadRunningState(void) {
+    CFPreferencesAppSynchronize(CFSTR(XLPreferenceDomain));
     CFPropertyListRef value = CFPreferencesCopyAppValue(
         CFSTR(XLRunningPreferenceKey), CFSTR(XLPreferenceDomain));
     BOOL running = (value && CFEqual(value, kCFBooleanTrue));
@@ -21,10 +22,51 @@ static void XLWriteRunningState(BOOL running) {
         NULL, NULL, YES);
 }
 
+@interface CCUIToggleModule (XLRefreshState)
+- (void)refreshState;
+@end
+
 @interface XingLanSwipeModule : CCUIToggleModule
 @end
 
+static void XLModuleStateChangedCallback(CFNotificationCenterRef center,
+                                         void *observer,
+                                         CFStringRef name,
+                                         const void *object,
+                                         CFDictionaryRef userInfo) {
+    (void)center; (void)name; (void)object; (void)userInfo;
+    XingLanSwipeModule *module = (__bridge XingLanSwipeModule *)observer;
+    if (!module) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([module respondsToSelector:@selector(refreshState)]) {
+            [module refreshState];
+        }
+    });
+}
+
 @implementation XingLanSwipeModule
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            (__bridge const void *)self,
+            XLModuleStateChangedCallback,
+            CFSTR(XLControlCenterStateNotification),
+            NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+    return self;
+}
+
+- (void)dealloc {
+    CFNotificationCenterRemoveObserver(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge const void *)self,
+        CFSTR(XLControlCenterStateNotification),
+        NULL);
+}
 
 - (UIImage *)iconGlyph {
     UIImageSymbolConfiguration *configuration =

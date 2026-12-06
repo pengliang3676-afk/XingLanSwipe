@@ -89,7 +89,7 @@ typedef NS_ENUM(NSInteger, XLTouchPhase) {
             childMask = XLPosition;
             break;
         case XLTouchPhaseUp:
-            childMask = XLTouch;
+            childMask = XLTouch | XLRange;
             break;
     }
     uint64_t timestamp = mach_absolute_time();
@@ -175,38 +175,45 @@ static const double XLPageTurnMaximumY = 0.700;
             return;
         }
 
-        // Keep the gesture in the central content area. The complete DOWN to UP
-        // Wide duration range used to verify whether slower swipes still page.
-        double startX = XLRandom(0.46, 0.54);
-        double endX = MIN(MAX(startX + XLRandom(-0.025, 0.025), 0.45), 0.55);
-        double startY = up ? XLRandom(0.82, 0.87) : XLRandom(0.20, 0.27);
-        double endY = up ? XLRandom(0.20, 0.27) : XLRandom(0.80, 0.86);
+        // Keep the gesture in the clean central content zone (avoiding bottom
+        // progress scrubbers, captions, tab bars, and top nav bars). Use a
+        // brisk natural flick curve with non-zero start and release velocity so
+        // vertical pagers reliably advance instead of snapping back.
+        double startX = XLRandom(0.44, 0.56);
+        double endX = MIN(MAX(startX + XLRandom(-0.030, 0.030), 0.42), 0.58);
+        double startY = up ? XLRandom(0.73, 0.80) : XLRandom(0.22, 0.29);
+        double endY = up ? XLRandom(0.17, 0.24) : XLRandom(0.75, 0.82);
         double controlOffset = XLRandom(-0.018, 0.018);
         double wobbleAmplitude = XLRandom(-0.0025, 0.0025);
-        double totalDuration = XLRandom(0.20, 0.65);
-        double pressHold = XLRandom(0.018, 0.030);
-        double releaseHold = XLRandom(0.008, 0.014);
+        double totalDuration = XLRandom(0.18, 0.32);
+        double pressHold = XLRandom(0.008, 0.016);
+        double releaseHold = XLRandom(0.002, 0.004);
         double moveDuration = totalDuration - pressHold - releaseHold;
-        NSInteger steps = 24 + (NSInteger)arc4random_uniform(9);
+        NSInteger steps = 18 + (NSInteger)arc4random_uniform(7);
         double timingWeights[32];
         double timingWeightTotal = 0.0;
-        for (NSInteger i = 0; i < steps; i++) {
+        for (NSInteger i = 0; i < steps - 1; i++) {
             timingWeights[i] = XLRandom(0.88, 1.12);
             timingWeightTotal += timingWeights[i];
         }
 
-        BOOL success = [self sendX:startX y:startY phase:XLTouchPhaseDown];
+        double lastX = startX;
+        double lastY = startY;
+        BOOL downSent = [self sendX:startX y:startY phase:XLTouchPhaseDown];
+        BOOL success = downSent;
         if (success) usleep((useconds_t)(pressHold * 1000000.0));
 
         for (NSInteger i = 1; success && i <= steps; i++) {
             double t = (double)i / (double)steps;
-            double eased = t * t * (3.0 - 2.0 * t);
+            double eased = 0.30 * t + 0.70 * (1.0 - pow(1.0 - t, 1.8));
             double curve = 4.0 * t * (1.0 - t) * controlOffset;
             double wobble = sin(M_PI * t) * sin(3.0 * M_PI * t) * wobbleAmplitude;
             double x = startX + (endX - startX) * eased + curve + wobble;
             double y = startY + (endY - startY) * eased;
+            lastX = x;
+            lastY = y;
             success = [self sendX:x y:y phase:XLTouchPhaseMove];
-            if (success) {
+            if (success && i < steps) {
                 double interval = moveDuration * timingWeights[i - 1] / timingWeightTotal;
                 usleep((useconds_t)(interval * 1000000.0));
             }
@@ -214,6 +221,8 @@ static const double XLPageTurnMaximumY = 0.700;
         if (success) {
             usleep((useconds_t)(releaseHold * 1000000.0));
             success = [self sendX:endX y:endY phase:XLTouchPhaseUp];
+        } else if (downSent) {
+            [self sendX:lastX y:lastY phase:XLTouchPhaseUp];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -283,7 +292,10 @@ static const double XLPageTurnMaximumY = 0.700;
               (unsigned long)anchorIndex, startY, endY, startX, endX, totalDuration,
               microPauseStep >= 0 ? @" (hesitates)" : @"");
 
-        BOOL success = [self sendX:startX y:startY phase:XLTouchPhaseDown];
+        double lastX = startX;
+        double lastY = startY;
+        BOOL downSent = [self sendX:startX y:startY phase:XLTouchPhaseDown];
+        BOOL success = downSent;
         if (success) usleep((useconds_t)(pressHold * 1000000.0));
 
         for (NSInteger i = 1; success && i <= steps; i++) {
@@ -301,6 +313,8 @@ static const double XLPageTurnMaximumY = 0.700;
             double wobble = sin(M_PI * t) * tremor;
             double x = startX + (endX - startX) * eased;
             double y = startY + (endY - startY) * eased + curve + wobble;
+            lastX = x;
+            lastY = y;
             success = [self sendX:x y:y phase:XLTouchPhaseMove];
             if (success) {
                 double interval = moveDuration * timingWeights[i - 1] / timingWeightTotal;
@@ -311,6 +325,8 @@ static const double XLPageTurnMaximumY = 0.700;
         if (success) {
             usleep((useconds_t)(releaseHold * 1000000.0));
             success = [self sendX:endX y:endY phase:XLTouchPhaseUp];
+        } else if (downSent) {
+            [self sendX:lastX y:lastY phase:XLTouchPhaseUp];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{

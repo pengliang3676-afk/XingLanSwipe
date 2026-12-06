@@ -3,7 +3,7 @@
 #import <math.h>
 #import <stdlib.h>
 
-typedef UIImage *(*XLCreateScreenImageFn)(void);
+typedef CFTypeRef (*XLCreateScreenImageFn)(void);
 
 static NSString *const XLDetectorErrorDomain = @"com.jibeib.xinglanswipe.detector";
 // Same normalized 42x53-pixel region used for the randomized tap on SE2.
@@ -48,8 +48,9 @@ static uint8_t *XLCreateGrayscalePixels(CGImageRef image, size_t width, size_t h
         return NULL;
     }
     CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
-    CGContextTranslateCTM(context, 0.0, (CGFloat)height);
-    CGContextScaleCTM(context, 1.0, -1.0);
+    // CGBitmapContext row 0 is already the top row of the image when drawing a
+    // CGImage directly; do not flip the CTM or the cropped pixels end up upside
+    // down relative to normalized screen Y.
     CGContextDrawImage(context, CGRectMake(0.0, 0.0, width, height), image);
     CGContextRelease(context);
     return pixels;
@@ -57,7 +58,11 @@ static uint8_t *XLCreateGrayscalePixels(CGImageRef image, size_t width, size_t h
 
 static double XLGrayAt(const uint8_t *pixels, size_t width, size_t height,
                        NSInteger x, NSInteger y) {
-    if (x < 0 || y < 0 || (size_t)x >= width || (size_t)y >= height) return 0.0;
+    if (width == 0 || height == 0) return 0.0;
+    if (x < 0) x = 0;
+    else if ((size_t)x >= width) x = (NSInteger)width - 1;
+    if (y < 0) y = 0;
+    else if ((size_t)y >= height) y = (NSInteger)height - 1;
     return pixels[(size_t)y * width + (size_t)x];
 }
 
@@ -83,15 +88,21 @@ static void XLSobelAt(const uint8_t *pixels, size_t width, size_t height,
 
 // Matches only the two diagonal strokes of a left-facing chevron. Edge
 // direction and magnitude are used, so neither icon nor background color is
-// fixed.
+// fixed. Requiring strong alignment with the diagonal normal rejects horizontal
+// and vertical bar borders, and checking both arms separately rejects single
+// diagonal lines.
 static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t height,
                                NSInteger vertexX, NSInteger centerY,
                                NSInteger armWidth, NSInteger armHeight) {
     double strengthSum = 0.0;
-    NSUInteger coveredSamples = 0;
-    NSUInteger totalSamples = 0;
+    NSUInteger upperCovered = 0, upperTotal = 0;
+    NSUInteger lowerCovered = 0, lowerTotal = 0;
+    NSInteger sampleStep = (armHeight >= 12) ? 2 : 1;
     for (NSInteger sign = -1; sign <= 1; sign += 2) {
-        for (NSInteger distance = 2; distance <= armHeight - 2; distance += 2) {
+        double normalX = -sign * (double)armHeight;
+        double normalY = (double)armWidth;
+        double normalLength = sqrt(normalX * normalX + normalY * normalY);
+        for (NSInteger distance = 2; distance <= armHeight - 2; distance += sampleStep) {
             double progress = (double)distance / (double)armHeight;
             NSInteger expectedX = vertexX + (NSInteger)lround(armWidth * progress);
             NSInteger expectedY = centerY + sign * distance;
@@ -103,25 +114,33 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
                               expectedX + offsetX, expectedY + offsetY,
                               &gx, &gy, &magnitude);
                     if (magnitude < 1.0) continue;
-                    double normalX = -sign * armHeight;
-                    double normalY = armWidth;
-                    double normalLength = sqrt(normalX * normalX + normalY * normalY);
                     double directionAgreement = fabs(
                         (gx * normalX + gy * normalY) /
                         (magnitude * normalLength));
+                    if (directionAgreement < 0.84) continue;
                     double strength = magnitude * directionAgreement;
                     if (strength > bestStrength) bestStrength = strength;
                 }
             }
             strengthSum += bestStrength;
-            if (bestStrength >= 160.0) coveredSamples++;
-            totalSamples++;
+            if (sign < 0) {
+                if (bestStrength >= 125.0) upperCovered++;
+                upperTotal++;
+            } else {
+                if (bestStrength >= 125.0) lowerCovered++;
+                lowerTotal++;
+            }
         }
     }
-    if (totalSamples == 0) return 0.0;
-    double averageStrength = strengthSum / totalSamples;
-    double strengthScore = MIN(1.0, averageStrength / 420.0);
-    double coverageScore = (double)coveredSamples / totalSamples;
+    NSUInteger totalSamples = upperTotal + lowerTotal;
+    if (upperTotal == 0 || lowerTotal == 0 || totalSamples == 0) return 0.0;
+    double upperCoverage = (double)upperCovered / (double)upperTotal;
+    double lowerCoverage = (double)lowerCovered / (double)lowerTotal;
+    double minArmCoverage = MIN(upperCoverage, lowerCoverage);
+    if (minArmCoverage < 0.50) return 0.0;
+    double averageStrength = strengthSum / (double)totalSamples;
+    double strengthScore = MIN(1.0, averageStrength / 340.0);
+    double coverageScore = 0.50 * (upperCoverage + lowerCoverage);
     return 0.55 * strengthScore + 0.45 * coverageScore;
 }
 
@@ -134,9 +153,15 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
         XLSetDetectorError(error, 1, @"screen capture function unavailable");
         return nil;
     }
-    UIImage *fullScreenImage = function();
-    if (!fullScreenImage.CGImage || fullScreenImage.size.width <= 0.0 ||
+    // _UICreateScreenUIImage follows the Create rule and returns a +1 retained
+    // UIImage. Transfer ownership to ARC via CFBridgingRelease so the full
+    // screen bitmap is released immediately after cropping.
+    CFTypeRef rawScreenImage = function();
+    UIImage *fullScreenImage = rawScreenImage ? CFBridgingRelease(rawScreenImage) : nil;
+    if (![fullScreenImage isKindOfClass:UIImage.class] ||
+        !fullScreenImage.CGImage || fullScreenImage.size.width <= 0.0 ||
         fullScreenImage.size.height <= 0.0) {
+        fullScreenImage = nil;
         XLSetDetectorError(error, 2, @"screen capture returned no image");
         return nil;
     }
@@ -173,6 +198,12 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
 
 - (double)matchScoreForBackRegion:(UIImage *)backRegion
                             error:(NSError **)error {
+    return [self matchScoreForBackRegion:backRegion normalizedPoint:NULL error:error];
+}
+
+- (double)matchScoreForBackRegion:(UIImage *)backRegion
+                  normalizedPoint:(nullable CGPoint *)normalizedPoint
+                            error:(NSError **)error {
     CGImageRef regionImage = backRegion.CGImage;
     if (!regionImage) {
         XLSetDetectorError(error, 5, @"back region image unavailable");
@@ -199,14 +230,23 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
     NSInteger bestX = 0, bestY = 0, bestWidth = 0, bestHeight = 0;
     NSInteger xStep = MAX(1, (NSInteger)lround(2.0 * widthScale));
     NSInteger yStep = MAX(1, (NSInteger)lround(2.0 * heightScale));
-    for (NSInteger vertexX = (NSInteger)lround(4.0 * widthScale);
-         vertexX <= (NSInteger)lround(18.0 * widthScale); vertexX += xStep) {
-        for (NSInteger centerY = (NSInteger)lround(14.0 * heightScale);
-             centerY <= (NSInteger)lround(34.0 * heightScale); centerY += yStep) {
-            for (NSInteger armWidth = (NSInteger)lround(14.0 * widthScale);
-                 armWidth <= (NSInteger)lround(24.0 * widthScale); armWidth += xStep) {
-                for (NSInteger armHeight = (NSInteger)lround(14.0 * heightScale);
-                     armHeight <= (NSInteger)lround(24.0 * heightScale); armHeight += yStep) {
+    NSInteger minVertexX = MAX(1, (NSInteger)lround(3.0 * widthScale));
+    NSInteger maxVertexX = MIN((NSInteger)regionWidth - 2, (NSInteger)lround(24.0 * widthScale));
+    NSInteger minCenterY = MAX(2, (NSInteger)lround(11.0 * heightScale));
+    NSInteger maxCenterY = MIN((NSInteger)regionHeight - 3, (NSInteger)lround(42.0 * heightScale));
+    NSInteger minArmWidth = MAX(6, (NSInteger)lround(9.0 * widthScale));
+    NSInteger maxArmWidth = MIN((NSInteger)regionWidth - 3, (NSInteger)lround(24.0 * widthScale));
+    NSInteger minArmHeight = MAX(6, (NSInteger)lround(9.0 * heightScale));
+    NSInteger maxArmHeight = MIN((NSInteger)regionHeight / 2 - 1, (NSInteger)lround(24.0 * heightScale));
+
+    for (NSInteger vertexX = minVertexX; vertexX <= maxVertexX; vertexX += xStep) {
+        for (NSInteger armWidth = minArmWidth; armWidth <= maxArmWidth; armWidth += xStep) {
+            if (vertexX + armWidth >= (NSInteger)regionWidth - 1) break;
+            for (NSInteger armHeight = minArmHeight; armHeight <= maxArmHeight; armHeight += yStep) {
+                if (armHeight * 10 < armWidth * 7 || armHeight * 10 > armWidth * 14) continue;
+                NSInteger lowCenterY = MAX(minCenterY, armHeight + 1);
+                NSInteger highCenterY = MIN(maxCenterY, (NSInteger)regionHeight - 2 - armHeight);
+                for (NSInteger centerY = lowCenterY; centerY <= highCenterY; centerY += yStep) {
                     double score = XLChevronScoreAt(
                         regionPixels, regionWidth, regionHeight,
                         vertexX, centerY, armWidth, armHeight);
@@ -223,6 +263,14 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
     }
 
     free(regionPixels);
+    if (normalizedPoint && bestWidth > 0 && bestHeight > 0) {
+        double centerInRegionX = ((double)bestX + (double)bestWidth * 0.5) / (double)regionWidth;
+        double centerInRegionY = (double)bestY / (double)regionHeight;
+        normalizedPoint->x = XLBackRegionMinimumX +
+            centerInRegionX * (XLBackRegionMaximumX - XLBackRegionMinimumX);
+        normalizedPoint->y = XLBackRegionMinimumY +
+            centerInRegionY * (XLBackRegionMaximumY - XLBackRegionMinimumY);
+    }
     NSLog(@"[XingLanSwipe] cropped back-chevron score=%.4f vertex=%ldx%ld arms=%ldx%ld region=%zux%zu",
           bestScore, (long)bestX, (long)bestY, (long)bestWidth,
           (long)bestHeight, regionWidth, regionHeight);

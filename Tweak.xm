@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <notify.h>
+#import <time.h>
 #import "XLBackIconDetector.h"
 #import "XLHIDSender.h"
 #import "XingLanSwipeShared.h"
@@ -16,7 +17,7 @@ static const double XLBackTapMinimumX = 0.036;
 static const double XLBackTapMaximumX = 0.092;
 static const double XLBackTapMinimumY = 0.942;
 static const double XLBackTapMaximumY = 0.982;
-static const double XLBackChevronThreshold = 0.65;
+static const double XLBackChevronThreshold = 0.62;
 
 // Novel (right-to-left page turn) cadence, in seconds.
 static const uint32_t XLNovelMinimumDelay = 6;
@@ -54,8 +55,8 @@ static BOOL xlActionBusy = NO;
 static BOOL xlDeviceLocked = NO;
 static int xlLockStateToken = 0;
 static NSUInteger xlRunGeneration = 0;
-static CFAbsoluteTime xlLastGestureEndTime = 0.0;
-static CFAbsoluteTime xlNextBackCheckTime = 0.0;
+static CFTimeInterval xlLastGestureEndTime = 0.0;
+static CFTimeInterval xlNextBackCheckTime = 0.0;
 static UIWindow *xlStatusWindow;
 static UIView *xlOverlayRootView;
 static UIButton *xlHomeStatusButton;
@@ -67,12 +68,17 @@ static NSLayoutConstraint *xlActionPanelWidthConstraint;
 static BOOL xlActionMenuExpanded = NO;
 
 static void XLSetRunning(BOOL running);
+static void XLInstallStatusOverlay(BOOL allowScenelessFallback);
 static void XLSetActionMenuExpanded(BOOL expanded, BOOL animated);
 static void XLHandleStatusButtonTap(void);
 static void XLHandlePauseButtonTap(void);
 static void XLHandleCloseButtonTap(void);
 static void XLHandleModeSwipeTap(void);
 static void XLHandleModeNovelTap(void);
+
+static CFTimeInterval XLMonotonicNow(void) {
+    return (CFTimeInterval)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000.0;
+}
 
 @interface XLStatusOverlayWindow : UIWindow
 @end
@@ -231,13 +237,13 @@ static void XLPerformPageTurnSwipe(void);
 
 static BOOL XLGestureCooldownIsActive(void) {
     if (xlLastGestureEndTime <= 0.0) return NO;
-    return CFAbsoluteTimeGetCurrent() - xlLastGestureEndTime < XLGestureCooldown;
+    return XLMonotonicNow() - xlLastGestureEndTime < XLGestureCooldown;
 }
 
 static void XLPerformSwipe(void) {
     XLCancelTimer();
     if (!xlRunning) return;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    CFTimeInterval now = XLMonotonicNow();
     BOOL backCheckDueSoon = xlNextBackCheckTime > 0.0 &&
         xlNextBackCheckTime - now <= XLGestureCooldown;
     if (xlActionBusy || XLGestureCooldownIsActive() || backCheckDueSoon) {
@@ -253,7 +259,7 @@ static void XLPerformSwipe(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (generation != xlRunGeneration) return;
             xlActionBusy = NO;
-            xlLastGestureEndTime = CFAbsoluteTimeGetCurrent();
+            xlLastGestureEndTime = XLMonotonicNow();
             NSLog(@"[XingLanSwipe] local %@ swipe %@",
                   swipeUp ? @"up" : @"down", success ? @"success" : @"failed");
             if (xlRunning) XLScheduleNext();
@@ -314,8 +320,10 @@ static void XLPerformBackSwipe(void) {
             UIImage *imageForMatch = backRegion;
             backRegion = nil;
             NSError *matchError = nil;
+            CGPoint detectedPoint = CGPointZero;
             double score = [xlBackIconDetector matchScoreForBackRegion:imageForMatch
-                                                                  error:&matchError];
+                                                       normalizedPoint:&detectedPoint
+                                                                 error:&matchError];
             imageForMatch = nil;
             BOOL found = !matchError && score >= XLBackChevronThreshold;
             NSString *errorText = matchError.localizedDescription;
@@ -339,20 +347,27 @@ static void XLPerformBackSwipe(void) {
                     return;
                 }
 
-                double tapX = XLRandomCoordinate(
-                    XLBackTapMinimumX, XLBackTapMaximumX);
-                double tapY = XLRandomCoordinate(
-                    XLBackTapMinimumY, XLBackTapMaximumY);
+                double tapX = 0.0;
+                double tapY = 0.0;
+                if (detectedPoint.x > 0.0 && detectedPoint.y > 0.0) {
+                    tapX = MIN(MAX(detectedPoint.x + XLRandomCoordinate(-0.006, 0.006),
+                                   XLBackTapMinimumX), XLBackTapMaximumX);
+                    tapY = MIN(MAX(detectedPoint.y + XLRandomCoordinate(-0.005, 0.005),
+                                   XLBackTapMinimumY), XLBackTapMaximumY);
+                } else {
+                    tapX = XLRandomCoordinate(XLBackTapMinimumX, XLBackTapMaximumX);
+                    tapY = XLRandomCoordinate(XLBackTapMinimumY, XLBackTapMaximumY);
+                }
                 if (!xlSender) xlSender = [XLHIDSender new];
-                NSLog(@"[XingLanSwipe] cropped back confirmed; randomized HID tap at %.4fx%.4f",
-                      tapX, tapY);
+                NSLog(@"[XingLanSwipe] cropped back confirmed; HID tap at %.4fx%.4f (detected %.4fx%.4f)",
+                      tapX, tapY, detectedPoint.x, detectedPoint.y);
                 [xlSender performTapAtNormalizedX:tapX y:tapY
                                        completion:^(BOOL success) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (generation != xlRunGeneration) return;
                         xlActionBusy = NO;
                         if (success) {
-                            xlLastGestureEndTime = CFAbsoluteTimeGetCurrent();
+                            xlLastGestureEndTime = XLMonotonicNow();
                         }
                         XLShowStatusText(success ? @"识✓" : @"点×", 4.0);
                         NSLog(@"[XingLanSwipe] cropped back tap %@",
@@ -387,7 +402,7 @@ static void XLScheduleNext(void) {
 static void XLScheduleBackSwipeAfterDelay(uint32_t delay) {
     XLCancelBackTimer();
     if (!xlRunning) return;
-    xlNextBackCheckTime = CFAbsoluteTimeGetCurrent() + delay;
+    xlNextBackCheckTime = XLMonotonicNow() + delay;
     NSLog(@"[XingLanSwipe] next system back check in %u seconds", delay);
     xlBackTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
         dispatch_get_main_queue());
@@ -448,7 +463,7 @@ static void XLPerformPageTurnSwipe(void) {
             if (generation != xlRunGeneration) return;
             xlActionBusy = NO;
             if (success) {
-                xlLastGestureEndTime = CFAbsoluteTimeGetCurrent();
+                xlLastGestureEndTime = XLMonotonicNow();
             } else {
                 // Keep the status fixed on "开" for successful swipes; only a
                 // failure is surfaced so a broken HID path stays visible.
@@ -561,28 +576,54 @@ static void XLHandleCloseButtonTap(void) {
 
 static void XLHandleModeSwipeTap(void) {
     XLSetMode(XLModeSwipe);
+    XLSetActionMenuExpanded(NO, YES);
 }
 
 static void XLHandleModeNovelTap(void) {
     XLSetMode(XLModePageTurn);
+    XLSetActionMenuExpanded(NO, YES);
 }
 
-static void XLInstallStatusOverlay(void) {
+static UIWindowScene *XLFindActiveWindowScene(void) {
+    if (@available(iOS 13.0, *)) {
+        UIApplication *application = UIApplication.sharedApplication;
+        if (!application) return nil;
+        UIWindowScene *fallbackScene = nil;
+        for (UIScene *scene in application.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            if (windowScene.activationState == UISceneActivationStateForegroundActive) {
+                return windowScene;
+            }
+            if (!fallbackScene &&
+                windowScene.activationState != UISceneActivationStateUnattached) {
+                fallbackScene = windowScene;
+            }
+        }
+        return fallbackScene;
+    }
+    return nil;
+}
+
+static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
+    UIWindowScene *activeScene = XLFindActiveWindowScene();
     if (xlStatusWindow) {
+        if (@available(iOS 13.0, *)) {
+            if (!xlStatusWindow.windowScene && activeScene) {
+                xlStatusWindow.windowScene = activeScene;
+                xlStatusWindow.frame = activeScene.coordinateSpace.bounds;
+                xlStatusWindow.hidden = NO;
+            }
+        }
         XLUpdateUI();
         return;
     }
 
-    CGRect bounds = UIScreen.mainScreen.bounds;
-    UIWindowScene *activeScene = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if ([scene isKindOfClass:UIWindowScene.class] &&
-            scene.activationState != UISceneActivationStateUnattached) {
-            activeScene = (UIWindowScene *)scene;
-            break;
-        }
+    if (!activeScene && !allowScenelessFallback) {
+        return;
     }
 
+    CGRect bounds = activeScene ? activeScene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     XLStatusOverlayWindow *window;
     if (@available(iOS 13.0, *)) {
         if (activeScene) {
@@ -820,6 +861,7 @@ static void XLControlCenterStateCallback(CFNotificationCenterRef center, void *o
     dispatch_async(dispatch_get_main_queue(), ^{
         xlUserPaused = NO;
         xlControlEnabled = requestedRunning;
+        XLInstallStatusOverlay(YES);
         XLSetRunning(requestedRunning && !xlDeviceLocked);
     });
 }
@@ -838,7 +880,27 @@ static void XingLanSwipeInit(void) {
                 xlControlEnabled = XLReadRunningPreference();
                 xlMode = XLReadModePreference();
                 XLRegisterLockStateObserver();
-                XLInstallStatusOverlay();
+                XLInstallStatusOverlay(NO);
+                NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+                [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                    object:nil
+                                     queue:NSOperationQueue.mainQueue
+                                usingBlock:^(__unused NSNotification *note) {
+                    XLInstallStatusOverlay(YES);
+                }];
+                if (@available(iOS 13.0, *)) {
+                    [center addObserverForName:UISceneDidActivateNotification
+                                        object:nil
+                                         queue:NSOperationQueue.mainQueue
+                                    usingBlock:^(__unused NSNotification *note) {
+                        XLInstallStatusOverlay(NO);
+                    }];
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(2.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    XLInstallStatusOverlay(YES);
+                });
                 XLSetRunning(xlControlEnabled && !xlUserPaused && !xlDeviceLocked);
                 CFNotificationCenterAddObserver(
                     CFNotificationCenterGetDarwinNotifyCenter(),

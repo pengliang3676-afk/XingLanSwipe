@@ -7,6 +7,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable UIImage *)captureBackRegionWithError:(NSError **)error;
 - (double)matchScoreForBackRegion:(UIImage *)backRegion
                             error:(NSError **)error;
+- (double)matchScoreForBackRegion:(UIImage *)backRegion
+                  normalizedPoint:(nullable CGPoint *)normalizedPoint
+                            error:(NSError **)error;
 
 @end
 
