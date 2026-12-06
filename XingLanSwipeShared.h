@@ -16,8 +16,8 @@
 
 #define XLDefaultSwipeMinDelay 125u
 #define XLDefaultSwipeMaxDelay 185u
-#define XLDefaultBackMinDelay 300u
-#define XLDefaultBackMaxDelay 600u
+#define XLDefaultBackMinDelay 240u
+#define XLDefaultBackMaxDelay 360u
 #define XLDefaultNovelMinDelay 5u
 #define XLDefaultNovelMaxDelay 10u
 #define XLMinAllowedDelay 1u

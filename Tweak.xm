@@ -8,7 +8,7 @@
 #import "XingLanSwipeShared.h"
 
 static const uint32_t XLConflictRetryDelay = 5;
-static const uint32_t XLDownSwipeProbabilityPercent = 8;
+static const uint32_t XLDownSwipeProbabilityPercent = 2;
 static const CFTimeInterval XLGestureCooldown = 5.0;
 static const double XLBackTapMinimumX = 0.036;
 static const double XLBackTapMaximumX = 0.092;
@@ -17,7 +17,7 @@ static const double XLBackTapMaximumY = 0.982;
 static const double XLBackChevronThreshold = 0.62;
 
 // Floating panel geometry, in points, tuned for the SE2 portrait screen. Five
-// stacked rows: video, novel, settings, pause, close.
+// stacked rows: video, novel, pause, settings, close.
 static const CGFloat XLStatusButtonSize = 54.0;
 static const CGFloat XLStatusButtonLeading = 5.0;
 static const CGFloat XLStatusButtonCenterOffset = 54.0;
@@ -54,6 +54,7 @@ static BOOL xlRunning = NO;
 static BOOL xlUserPaused = NO;
 static BOOL xlSettingsOpen = NO;
 static BOOL xlActionBusy = NO;
+static BOOL xlLastSwipeWasDown = NO;
 static BOOL xlDeviceLocked = NO;
 static int xlLockStateToken = 0;
 static NSUInteger xlRunGeneration = 0;
@@ -266,7 +267,9 @@ static void XLPerformSwipe(void) {
     }
     xlActionBusy = YES;
     NSUInteger generation = xlRunGeneration;
-    BOOL swipeUp = arc4random_uniform(100) >= XLDownSwipeProbabilityPercent;
+    BOOL swipeUp = xlLastSwipeWasDown ||
+        (arc4random_uniform(100) >= XLDownSwipeProbabilityPercent);
+    xlLastSwipeWasDown = !swipeUp;
     if (!xlSender) xlSender = [XLHIDSender new];
     [xlSender performNaturalSwipeUp:swipeUp completion:^(BOOL success) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -641,6 +644,7 @@ static void XLSetRunning(BOOL running) {
         XLCancelBackTimer();
         XLCancelPageTurnTimer();
         xlActionBusy = NO;
+        xlLastSwipeWasDown = NO;
         xlLastGestureEndTime = 0.0;
         NSLog(@"[XingLanSwipe] stopped");
     }
@@ -807,7 +811,7 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [UIColor colorWithRed:1.0 green:0.70 blue:0.72 alpha:1.0];
     UIColor *dividerColor = [UIColor colorWithWhite:1.0 alpha:0.22];
 
-    // Five stacked rows, top to bottom: video, novel, settings, pause, close.
+    // Five stacked rows, top to bottom: video, novel, pause, settings, close.
     // The two mode rows share one highlight block so the active mode stands
     // out, while the three action rows carry no highlight at all.
     UIButton *modeSwipeButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -944,19 +948,19 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [modeNovelButton.widthAnchor constraintEqualToConstant:cellWidth],
         [modeNovelButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
-        [settingsButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
-                                                     constant:cellLeading],
-        [settingsButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                                 constant:2.0 * XLPanelRowHeight],
-        [settingsButton.widthAnchor constraintEqualToConstant:cellWidth],
-        [settingsButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
-
         [pauseButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                   constant:cellLeading],
         [pauseButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                              constant:3.0 * XLPanelRowHeight],
+                                              constant:2.0 * XLPanelRowHeight],
         [pauseButton.widthAnchor constraintEqualToConstant:cellWidth],
         [pauseButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
+
+        [settingsButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
+                                                     constant:cellLeading],
+        [settingsButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
+                                                 constant:3.0 * XLPanelRowHeight],
+        [settingsButton.widthAnchor constraintEqualToConstant:cellWidth],
+        [settingsButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
         [closeButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                   constant:cellLeading],
