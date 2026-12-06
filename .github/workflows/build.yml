@@ -7,8 +7,6 @@ on:
     paths:
       - "Tweak.xm"
       - "XingLanSwipeShared.h"
-      - "XLBackAXDetector.h"
-      - "XLBackAXDetector.m"
       - "XLBackIconDetector.h"
       - "XLBackIconDetector.m"
       - "XLHIDSender.h"

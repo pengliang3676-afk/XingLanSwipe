@@ -1,8 +1,8 @@
 Package: com.jibeib.xinglanswipe
 Name: 星澜脚本
-Version: 12.06.04
+Version: 12.06.05
 Architecture: iphoneos-arm64e
-Description: RootHide 正式版。单包集成视频上滑（2% 不连续下滑）、返回双保险（AX 无障碍优先 + 识图兜底 + 点后 2 秒复检补点）、小说左滑翻页与内置数字键盘设置面板。默认：上滑 125–185 秒、返回 240–360 秒、小说 5–10 秒。
+Description: RootHide 正式版。控制中心开关为总开关；悬浮面板从上到下依次为「视频 / 小说 / 暂停 / 设置 / 关闭」，支持面板内弹窗自带数字键盘自定义三组间隔时间并即时生效。默认：视频上滑 125–185 秒（2% 下滑且不连续下滑）、返回识别 240–360 秒、小说翻页 5–10 秒。
 Maintainer: XingLan
 Author: XingLan
 Section: Tweaks
