@@ -16,14 +16,14 @@ static const double XLBackTapMinimumY = 0.942;
 static const double XLBackTapMaximumY = 0.982;
 static const double XLBackChevronThreshold = 0.62;
 
-// Floating panel geometry, in points, tuned for the SE2 portrait screen. Five
-// stacked rows: video, novel, pause, settings, close.
+// Floating panel geometry, in points, tuned for the SE2 portrait screen. Four
+// stacked rows: video, novel, settings, close.
 static const CGFloat XLStatusButtonSize = 54.0;
 static const CGFloat XLStatusButtonLeading = 5.0;
 static const CGFloat XLStatusButtonCenterOffset = 74.0;
 static const CGFloat XLPanelWidth = 108.0;
 static const CGFloat XLPanelRowHeight = 44.0;
-static const CGFloat XLPanelHeight = 220.0;
+static const CGFloat XLPanelHeight = 176.0;
 static const CGFloat XLPanelCornerRadius = 20.0;
 static const CGFloat XLPanelOverlap = 27.0;
 static const CGFloat XLPanelRowInset = 2.0;
@@ -65,7 +65,6 @@ static UIView *xlOverlayRootView;
 static XLSettingsOverlayView *xlSettingsOverlay;
 static UIButton *xlHomeStatusButton;
 static UIView *xlActionPanel;
-static UIButton *xlPauseButton;
 static UIButton *xlModeSwipeButton;
 static UIButton *xlModeNovelButton;
 static NSLayoutConstraint *xlActionPanelWidthConstraint;
@@ -75,15 +74,16 @@ static void XLSetRunning(BOOL running);
 static void XLInstallStatusOverlay(BOOL allowScenelessFallback);
 static void XLSetActionMenuExpanded(BOOL expanded, BOOL animated);
 static void XLHandleStatusButtonTap(void);
+static void XLHandleStatusButtonLongPress(UILongPressGestureRecognizer *gesture);
 static void XLHandleSettingsButtonTap(void);
-static void XLHandlePauseButtonTap(void);
 static void XLHandleCloseButtonTap(void);
 static void XLHandleModeSwipeTap(void);
 static void XLHandleModeNovelTap(void);
 static void XLHideSettingsOverlay(void);
 
 static BOOL XLShouldBeRunning(void) {
-    return xlControlEnabled && !xlUserPaused && !xlDeviceLocked && !xlSettingsOpen;
+    return xlControlEnabled && !xlUserPaused && !xlDeviceLocked &&
+           !xlSettingsOpen && !xlActionMenuExpanded;
 }
 
 static CFTimeInterval XLMonotonicNow(void) {
@@ -109,12 +109,12 @@ static CFTimeInterval XLMonotonicNow(void) {
     XLHandleStatusButtonTap();
 }
 
-- (void)xlSettingsTapped {
-    XLHandleSettingsButtonTap();
+- (void)xlStatusLongPressed:(UILongPressGestureRecognizer *)gesture {
+    XLHandleStatusButtonLongPress(gesture);
 }
 
-- (void)xlPauseTapped {
-    XLHandlePauseButtonTap();
+- (void)xlSettingsTapped {
+    XLHandleSettingsButtonTap();
 }
 
 - (void)xlCloseTapped {
@@ -175,9 +175,12 @@ static void XLUpdateUI(void) {
             return;
         }
         status.hidden = NO;
-        NSString *statusText = xlUserPaused ? @"停" : (xlRunning ? @"开" : @"关");
+        BOOL displayRunning = xlRunning ||
+            (xlControlEnabled && !xlUserPaused && !xlDeviceLocked &&
+             (xlActionMenuExpanded || xlSettingsOpen));
+        NSString *statusText = xlUserPaused ? @"停" : (displayRunning ? @"开" : @"关");
         [status setTitle:statusText forState:UIControlStateNormal];
-        if (xlRunning) {
+        if (displayRunning) {
             status.backgroundColor =
                 [UIColor colorWithRed:0.90 green:0.12 blue:0.16 alpha:0.90];
         } else if (xlUserPaused) {
@@ -186,12 +189,6 @@ static void XLUpdateUI(void) {
         } else {
             status.backgroundColor = [UIColor colorWithWhite:0.35 alpha:0.82];
         }
-        [xlPauseButton setTitle:(xlUserPaused ? @"继续" : @"暂停")
-                       forState:UIControlStateNormal];
-        [xlPauseButton setTitleColor:(xlUserPaused
-            ? [UIColor colorWithRed:0.20 green:0.84 blue:0.38 alpha:1.0]
-            : [UIColor colorWithRed:1.0 green:0.70 blue:0.72 alpha:1.0])
-                       forState:UIControlStateNormal];
 
         // Both modes always render in full white; only the highlight block
         // marks which one is active.
@@ -653,12 +650,22 @@ static void XLSetRunning(BOOL running) {
 
 static void XLHandleStatusButtonTap(void) {
     if (!xlControlEnabled) return;
-    BOOL willExpand = !xlActionMenuExpanded;
-    if (willExpand && !xlUserPaused) {
-        xlUserPaused = YES;
+    if (xlActionMenuExpanded) {
+        XLSetActionMenuExpanded(NO, YES);
         XLSetRunning(XLShouldBeRunning());
+        return;
     }
-    XLSetActionMenuExpanded(willExpand, YES);
+    xlUserPaused = !xlUserPaused;
+    XLSetRunning(XLShouldBeRunning());
+}
+
+static void XLHandleStatusButtonLongPress(UILongPressGestureRecognizer *gesture) {
+    if (!xlControlEnabled || gesture.state != UIGestureRecognizerStateBegan) return;
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+    XLSetActionMenuExpanded(!xlActionMenuExpanded, YES);
+    XLSetRunning(XLShouldBeRunning());
 }
 
 static void XLHideSettingsOverlay(void) {
@@ -709,13 +716,6 @@ static void XLHandleSettingsButtonTap(void) {
     xlSettingsOverlay.userInteractionEnabled = YES;
 }
 
-static void XLHandlePauseButtonTap(void) {
-    if (!xlControlEnabled) return;
-    xlUserPaused = !xlUserPaused;
-    XLSetRunning(XLShouldBeRunning());
-    XLSetActionMenuExpanded(NO, YES);
-}
-
 static void XLHandleCloseButtonTap(void) {
     if (!xlControlEnabled) return;
     xlUserPaused = NO;
@@ -732,11 +732,13 @@ static void XLHandleCloseButtonTap(void) {
 static void XLHandleModeSwipeTap(void) {
     XLSetMode(XLModeSwipe);
     XLSetActionMenuExpanded(NO, YES);
+    XLSetRunning(XLShouldBeRunning());
 }
 
 static void XLHandleModeNovelTap(void) {
     XLSetMode(XLModePageTurn);
     XLSetActionMenuExpanded(NO, YES);
+    XLSetRunning(XLShouldBeRunning());
 }
 
 static UIWindowScene *XLFindActiveWindowScene(void) {
@@ -814,10 +816,9 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
 
     UIColor *dividerColor = [UIColor colorWithWhite:1.0 alpha:0.22];
 
-    // Five stacked rows, top to bottom: video, novel, pause, settings, close.
+    // Four stacked rows, top to bottom: video, novel, settings, close.
     // The two mode rows share one highlight block so the active mode stands
-    // out, while the three action rows carry no highlight at all. All labels
-    // render in white except the middle pause/resume row.
+    // out, while the two action rows carry no highlight at all.
     UIButton *modeSwipeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     modeSwipeButton.translatesAutoresizingMaskIntoConstraints = NO;
     [modeSwipeButton setTitle:@"视频" forState:UIControlStateNormal];
@@ -853,16 +854,6 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
                        action:@selector(xlSettingsTapped)
              forControlEvents:UIControlEventTouchUpInside];
 
-    UIButton *pauseButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    pauseButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [pauseButton setTitle:@"暂停" forState:UIControlStateNormal];
-    [pauseButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    pauseButton.titleLabel.font =
-        [UIFont boldSystemFontOfSize:XLPanelTitleFontSize];
-    [pauseButton addTarget:controller
-                    action:@selector(xlPauseTapped)
-          forControlEvents:UIControlEventTouchUpInside];
-
     UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     closeButton.translatesAutoresizingMaskIntoConstraints = NO;
     [closeButton setTitle:@"关闭" forState:UIControlStateNormal];
@@ -875,29 +866,24 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
 
     // Thin separators between rows. The one between the mode rows and the
     // action rows is heavier so the two groups read as different kinds of
-    // control. All four straddle a row boundary rather than consuming space.
+    // control. All three straddle a row boundary rather than consuming space.
     UIView *dividerModeNovel = [UIView new];
     dividerModeNovel.translatesAutoresizingMaskIntoConstraints = NO;
     dividerModeNovel.backgroundColor = dividerColor;
     UIView *dividerGroup = [UIView new];
     dividerGroup.translatesAutoresizingMaskIntoConstraints = NO;
     dividerGroup.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.38];
-    UIView *dividerSettingsPause = [UIView new];
-    dividerSettingsPause.translatesAutoresizingMaskIntoConstraints = NO;
-    dividerSettingsPause.backgroundColor = dividerColor;
-    UIView *dividerPauseClose = [UIView new];
-    dividerPauseClose.translatesAutoresizingMaskIntoConstraints = NO;
-    dividerPauseClose.backgroundColor = dividerColor;
+    UIView *dividerSettingsClose = [UIView new];
+    dividerSettingsClose.translatesAutoresizingMaskIntoConstraints = NO;
+    dividerSettingsClose.backgroundColor = dividerColor;
 
     [actionPanel addSubview:modeSwipeButton];
     [actionPanel addSubview:modeNovelButton];
     [actionPanel addSubview:settingsButton];
-    [actionPanel addSubview:pauseButton];
     [actionPanel addSubview:closeButton];
     [actionPanel addSubview:dividerModeNovel];
     [actionPanel addSubview:dividerGroup];
-    [actionPanel addSubview:dividerSettingsPause];
-    [actionPanel addSubview:dividerPauseClose];
+    [actionPanel addSubview:dividerSettingsClose];
     [controller.view addSubview:actionPanel];
 
     UIButton *status = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -919,6 +905,12 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     [status addTarget:controller
                action:@selector(xlStatusTapped)
      forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:controller
+                                                      action:@selector(xlStatusLongPressed:)];
+    longPress.minimumPressDuration = 0.35;
+    longPress.cancelsTouchesInView = YES;
+    [status addGestureRecognizer:longPress];
     [controller.view addSubview:status];
 
     UILayoutGuide *safeArea = controller.view.safeAreaLayoutGuide;
@@ -939,7 +931,7 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         panelWidth,
         [actionPanel.heightAnchor constraintEqualToConstant:XLPanelHeight],
 
-        // Rows sit at fixed offsets so the five rows plus the separators, which
+        // Rows sit at fixed offsets so the four rows plus the separators, which
         // straddle the boundaries, total exactly XLPanelHeight.
         [modeSwipeButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                       constant:cellLeading],
@@ -954,24 +946,17 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [modeNovelButton.widthAnchor constraintEqualToConstant:cellWidth],
         [modeNovelButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
-        [pauseButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
-                                                  constant:cellLeading],
-        [pauseButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                              constant:2.0 * XLPanelRowHeight],
-        [pauseButton.widthAnchor constraintEqualToConstant:cellWidth],
-        [pauseButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
-
         [settingsButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                      constant:cellLeading],
         [settingsButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                                 constant:3.0 * XLPanelRowHeight],
+                                                 constant:2.0 * XLPanelRowHeight],
         [settingsButton.widthAnchor constraintEqualToConstant:cellWidth],
         [settingsButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
         [closeButton.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
                                                   constant:cellLeading],
         [closeButton.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                              constant:4.0 * XLPanelRowHeight],
+                                              constant:3.0 * XLPanelRowHeight],
         [closeButton.widthAnchor constraintEqualToConstant:cellWidth],
         [closeButton.heightAnchor constraintEqualToConstant:XLPanelRowHeight],
 
@@ -989,25 +974,17 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
         [dividerGroup.widthAnchor constraintEqualToConstant:rowWidth],
         [dividerGroup.heightAnchor constraintEqualToConstant:1.0],
 
-        [dividerSettingsPause.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
-                                                           constant:XLPanelOverlap],
-        [dividerSettingsPause.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                                       constant:3.0 * XLPanelRowHeight - 0.5],
-        [dividerSettingsPause.widthAnchor constraintEqualToConstant:rowWidth],
-        [dividerSettingsPause.heightAnchor constraintEqualToConstant:1.0],
-
-        [dividerPauseClose.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
-                                                        constant:XLPanelOverlap],
-        [dividerPauseClose.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
-                                                    constant:4.0 * XLPanelRowHeight - 0.5],
-        [dividerPauseClose.widthAnchor constraintEqualToConstant:rowWidth],
-        [dividerPauseClose.heightAnchor constraintEqualToConstant:1.0],
+        [dividerSettingsClose.leadingAnchor constraintEqualToAnchor:actionPanel.leadingAnchor
+                                                            constant:XLPanelOverlap],
+        [dividerSettingsClose.topAnchor constraintEqualToAnchor:actionPanel.topAnchor
+                                                        constant:3.0 * XLPanelRowHeight - 0.5],
+        [dividerSettingsClose.widthAnchor constraintEqualToConstant:rowWidth],
+        [dividerSettingsClose.heightAnchor constraintEqualToConstant:1.0],
     ]];
     xlStatusWindow = window;
     xlOverlayRootView = controller.view;
     xlHomeStatusButton = status;
     xlActionPanel = actionPanel;
-    xlPauseButton = pauseButton;
     xlModeSwipeButton = modeSwipeButton;
     xlModeNovelButton = modeNovelButton;
     xlActionPanelWidthConstraint = panelWidth;
