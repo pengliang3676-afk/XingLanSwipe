@@ -20,7 +20,7 @@ static const double XLBackChevronThreshold = 0.62;
 // stacked rows: video, novel, settings, close.
 static const CGFloat XLStatusButtonSize = 54.0;
 static const CGFloat XLStatusButtonLeading = 5.0;
-static const CGFloat XLStatusButtonCenterOffset = 64.0;
+static const CGFloat XLStatusButtonCenterOffset = 68.5;
 static const CGFloat XLPanelWidth = 108.0;
 static const CGFloat XLPanelRowHeight = 44.0;
 static const CGFloat XLPanelHeight = 176.0;
