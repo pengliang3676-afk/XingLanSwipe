@@ -20,14 +20,14 @@ static const double XLBackChevronThreshold = 0.62;
 // stacked rows: video, novel, pause, settings, close.
 static const CGFloat XLStatusButtonSize = 54.0;
 static const CGFloat XLStatusButtonLeading = 5.0;
-static const CGFloat XLStatusButtonCenterOffset = 54.0;
-static const CGFloat XLPanelWidth = 92.0;
-static const CGFloat XLPanelRowHeight = 38.0;
-static const CGFloat XLPanelHeight = 190.0;
+static const CGFloat XLStatusButtonCenterOffset = 74.0;
+static const CGFloat XLPanelWidth = 108.0;
+static const CGFloat XLPanelRowHeight = 44.0;
+static const CGFloat XLPanelHeight = 220.0;
 static const CGFloat XLPanelCornerRadius = 20.0;
 static const CGFloat XLPanelOverlap = 27.0;
-static const CGFloat XLPanelRowInset = 3.0;
-static const CGFloat XLPanelTitleFontSize = 16.0;
+static const CGFloat XLPanelRowInset = 2.0;
+static const CGFloat XLPanelTitleFontSize = 21.0;
 
 typedef NS_ENUM(NSInteger, XLMode) {
     XLModeSwipe = XLModeSwipeValue,
@@ -653,7 +653,12 @@ static void XLSetRunning(BOOL running) {
 
 static void XLHandleStatusButtonTap(void) {
     if (!xlControlEnabled) return;
-    XLSetActionMenuExpanded(!xlActionMenuExpanded, YES);
+    BOOL willExpand = !xlActionMenuExpanded;
+    if (willExpand && !xlUserPaused) {
+        xlUserPaused = YES;
+        XLSetRunning(XLShouldBeRunning());
+    }
+    XLSetActionMenuExpanded(willExpand, YES);
 }
 
 static void XLHideSettingsOverlay(void) {
@@ -807,13 +812,12 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     actionPanel.alpha = 0.0;
     actionPanel.userInteractionEnabled = NO;
 
-    UIColor *actionColor =
-        [UIColor colorWithRed:1.0 green:0.70 blue:0.72 alpha:1.0];
     UIColor *dividerColor = [UIColor colorWithWhite:1.0 alpha:0.22];
 
     // Five stacked rows, top to bottom: video, novel, pause, settings, close.
     // The two mode rows share one highlight block so the active mode stands
-    // out, while the three action rows carry no highlight at all.
+    // out, while the three action rows carry no highlight at all. All labels
+    // render in white except the middle pause/resume row.
     UIButton *modeSwipeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     modeSwipeButton.translatesAutoresizingMaskIntoConstraints = NO;
     [modeSwipeButton setTitle:@"视频" forState:UIControlStateNormal];
@@ -841,7 +845,7 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     UIButton *settingsButton = [UIButton buttonWithType:UIButtonTypeCustom];
     settingsButton.translatesAutoresizingMaskIntoConstraints = NO;
     [settingsButton setTitle:@"设置" forState:UIControlStateNormal];
-    [settingsButton setTitleColor:[UIColor colorWithRed:0.45 green:0.78 blue:1.0 alpha:1.0]
+    [settingsButton setTitleColor:UIColor.whiteColor
                          forState:UIControlStateNormal];
     settingsButton.titleLabel.font =
         [UIFont boldSystemFontOfSize:XLPanelTitleFontSize];
@@ -862,7 +866,7 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeCustom];
     closeButton.translatesAutoresizingMaskIntoConstraints = NO;
     [closeButton setTitle:@"关闭" forState:UIControlStateNormal];
-    [closeButton setTitleColor:actionColor forState:UIControlStateNormal];
+    [closeButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     closeButton.titleLabel.font =
         [UIFont boldSystemFontOfSize:XLPanelTitleFontSize];
     [closeButton addTarget:controller
@@ -899,7 +903,9 @@ static void XLInstallStatusOverlay(BOOL allowScenelessFallback) {
     UIButton *status = [UIButton buttonWithType:UIButtonTypeCustom];
     status.translatesAutoresizingMaskIntoConstraints = NO;
     status.userInteractionEnabled = YES;
-    status.titleLabel.font = [UIFont boldSystemFontOfSize:20.0];
+    status.titleLabel.font = [UIFont boldSystemFontOfSize:22.0];
+    status.titleLabel.adjustsFontSizeToFitWidth = YES;
+    status.titleLabel.minimumScaleFactor = 0.72;
     [status setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     status.backgroundColor = [UIColor colorWithWhite:0.35 alpha:0.82];
     status.layer.cornerRadius = XLStatusButtonSize / 2.0;
