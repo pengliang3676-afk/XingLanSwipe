@@ -15,6 +15,11 @@ static const double XLBackTapMaximumX = 0.092;
 static const double XLBackTapMinimumY = 0.942;
 static const double XLBackTapMaximumY = 0.982;
 static const double XLBackChevronThreshold = 0.62;
+static const NSUInteger XLMaxBackLoopTaps = 20;
+static const double XLBackStepMinimumDelay = 1.2;
+static const double XLBackStepMaximumDelay = 2.0;
+static const double XLPostBackSwipeMinimumDelay = 1.0;
+static const double XLPostBackSwipeMaximumDelay = 3.0;
 
 // Floating panel geometry, in points, tuned for the SE2 portrait screen. Four
 // stacked rows: video, novel, settings, close.
@@ -301,6 +306,148 @@ static double XLRandomCoordinate(double minimum, double maximum) {
     return minimum + (maximum - minimum) * unit;
 }
 
+static void XLFinishBackLoop(NSUInteger generation,
+                             NSString *badgeText,
+                             BOOL performedGesture,
+                             BOOL rescheduleSwipe) {
+    if (generation != xlRunGeneration) return;
+    xlActionBusy = NO;
+    if (performedGesture) {
+        xlLastGestureEndTime = XLMonotonicNow();
+    }
+    XLShowStatusText(badgeText, 4.0);
+    if (xlRunning) {
+        if (rescheduleSwipe) XLScheduleNext();
+        XLScheduleNextBackSwipe();
+    }
+}
+
+static void XLRunBackLoopStep(NSUInteger generation, NSUInteger tapsDone) {
+    if (!xlRunning || generation != xlRunGeneration) return;
+    if (!xlBackIconDetector) xlBackIconDetector = [XLBackIconDetector new];
+
+    __block UIImage *bottomBar = nil;
+    __block NSError *captureError = nil;
+    @autoreleasepool {
+        bottomBar = [xlBackIconDetector captureBottomBarWithError:&captureError];
+    }
+    if (!bottomBar) {
+        NSLog(@"[XingLanSwipe] bottom bar capture failed (step %lu): %@",
+              (unsigned long)tapsDone,
+              captureError.localizedDescription ?: @"unknown");
+        captureError = nil;
+        XLFinishBackLoop(generation, @"图×", tapsDone > 0, NO);
+        return;
+    }
+
+    dispatch_async(xlImageMatchQueue, ^{
+        @autoreleasepool {
+            UIImage *imageForMatch = bottomBar;
+            bottomBar = nil;
+            NSError *matchError = nil;
+            XLBottomBarAnalysis analysis;
+            BOOL ok = [xlBackIconDetector analyzeBottomBar:imageForMatch
+                                                    result:&analysis
+                                                     error:&matchError];
+            imageForMatch = nil;
+            NSString *errorText = ok ? nil : (matchError.localizedDescription ?: @"unknown");
+            matchError = nil;
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!xlRunning || generation != xlRunGeneration) return;
+                if (errorText.length > 0) {
+                    NSLog(@"[XingLanSwipe] bottom bar analysis failed: %@", errorText);
+                    XLFinishBackLoop(generation, @"图×", tapsDone > 0, NO);
+                    return;
+                }
+
+                // 1. Target Video Home Page reached!
+                if (analysis.isVideoHomePage) {
+                    if (tapsDone == 0) {
+                        NSLog(@"[XingLanSwipe] already on video home page; no back tap needed");
+                        XLFinishBackLoop(generation, @"无", NO, NO);
+                        return;
+                    }
+                    double swipeDelay = XLRandomCoordinate(
+                        XLPostBackSwipeMinimumDelay, XLPostBackSwipeMaximumDelay);
+                    NSLog(@"[XingLanSwipe] returned to video home after %lu tap(s); up-swiping in %.2fs",
+                          (unsigned long)tapsDone, swipeDelay);
+                    XLCancelTimer();
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                 (int64_t)(swipeDelay * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (!xlRunning || generation != xlRunGeneration) return;
+                        if (!xlSender) xlSender = [XLHIDSender new];
+                        [xlSender performNaturalSwipeUp:YES completion:^(BOOL swipeOK) {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (generation != xlRunGeneration) return;
+                                xlLastSwipeWasDown = NO;
+                                NSLog(@"[XingLanSwipe] post-return up swipe %@",
+                                      swipeOK ? @"success" : @"failed");
+                                XLFinishBackLoop(generation, @"返✓", YES, YES);
+                            });
+                        }];
+                    });
+                    return;
+                }
+
+                // 2. Not on Video Home yet: check whether '<' back button is present.
+                BOOL foundChevron = analysis.chevronScore >= XLBackChevronThreshold;
+                if (!foundChevron) {
+                    NSLog(@"[XingLanSwipe] not on video home and no back chevron (taps=%lu score=%.4f)",
+                          (unsigned long)tapsDone, analysis.chevronScore);
+                    XLFinishBackLoop(generation, tapsDone > 0 ? @"识✓" : @"无",
+                                     tapsDone > 0, NO);
+                    return;
+                }
+
+                if (tapsDone >= XLMaxBackLoopTaps) {
+                    NSLog(@"[XingLanSwipe] back loop hit safety limit (%lu taps)",
+                          (unsigned long)XLMaxBackLoopTaps);
+                    XLFinishBackLoop(generation, @"返×", YES, NO);
+                    return;
+                }
+
+                double tapX = 0.0;
+                double tapY = 0.0;
+                if (analysis.chevronPoint.x > 0.0 && analysis.chevronPoint.y > 0.0) {
+                    tapX = MIN(MAX(analysis.chevronPoint.x + XLRandomCoordinate(-0.006, 0.006),
+                                   XLBackTapMinimumX), XLBackTapMaximumX);
+                    tapY = MIN(MAX(analysis.chevronPoint.y + XLRandomCoordinate(-0.005, 0.005),
+                                   XLBackTapMinimumY), XLBackTapMaximumY);
+                } else {
+                    tapX = XLRandomCoordinate(XLBackTapMinimumX, XLBackTapMaximumX);
+                    tapY = XLRandomCoordinate(XLBackTapMinimumY, XLBackTapMaximumY);
+                }
+                if (!xlSender) xlSender = [XLHIDSender new];
+                NSLog(@"[XingLanSwipe] back loop tap #%lu at %.4fx%.4f (detected %.4fx%.4f)",
+                      (unsigned long)(tapsDone + 1), tapX, tapY,
+                      (double)analysis.chevronPoint.x, (double)analysis.chevronPoint.y);
+
+                [xlSender performTapAtNormalizedX:tapX y:tapY
+                                       completion:^(BOOL success) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!xlRunning || generation != xlRunGeneration) return;
+                        if (!success) {
+                            NSLog(@"[XingLanSwipe] back loop tap #%lu failed",
+                                  (unsigned long)(tapsDone + 1));
+                            XLFinishBackLoop(generation, @"点×", tapsDone > 0, NO);
+                            return;
+                        }
+                        double nextCheckDelay = XLRandomCoordinate(
+                            XLBackStepMinimumDelay, XLBackStepMaximumDelay);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                     (int64_t)(nextCheckDelay * NSEC_PER_SEC)),
+                                       dispatch_get_main_queue(), ^{
+                            XLRunBackLoopStep(generation, tapsDone + 1);
+                        });
+                    });
+                }];
+            });
+        }
+    });
+}
+
 static void XLPerformBackSwipe(void) {
     XLCancelBackTimer();
     if (!xlRunning) return;
@@ -311,86 +458,7 @@ static void XLPerformBackSwipe(void) {
     }
     xlActionBusy = YES;
     NSUInteger generation = xlRunGeneration;
-    if (!xlBackIconDetector) xlBackIconDetector = [XLBackIconDetector new];
-
-    __block UIImage *backRegion = nil;
-    __block NSError *captureError = nil;
-    @autoreleasepool {
-        backRegion = [xlBackIconDetector captureBackRegionWithError:&captureError];
-    }
-    if (!backRegion) {
-        xlActionBusy = NO;
-        NSLog(@"[XingLanSwipe] cropped back capture failed: %@",
-              captureError.localizedDescription ?: @"unknown");
-        captureError = nil;
-        XLShowStatusText(@"图×", 4.0);
-        XLScheduleNextBackSwipe();
-        return;
-    }
-
-    dispatch_async(xlImageMatchQueue, ^{
-        @autoreleasepool {
-            UIImage *imageForMatch = backRegion;
-            backRegion = nil;
-            NSError *matchError = nil;
-            CGPoint detectedPoint = CGPointZero;
-            double score = [xlBackIconDetector matchScoreForBackRegion:imageForMatch
-                                                       normalizedPoint:&detectedPoint
-                                                                 error:&matchError];
-            imageForMatch = nil;
-            BOOL found = !matchError && score >= XLBackChevronThreshold;
-            NSString *errorText = matchError.localizedDescription;
-            matchError = nil;
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!xlRunning || generation != xlRunGeneration) return;
-                if (errorText.length > 0) {
-                    xlActionBusy = NO;
-                    NSLog(@"[XingLanSwipe] cropped back match failed: %@", errorText);
-                    XLShowStatusText(@"图×", 4.0);
-                    XLScheduleNextBackSwipe();
-                    return;
-                }
-                NSLog(@"[XingLanSwipe] cropped back detection %@ score=%.4f",
-                      found ? @"present" : @"absent", score);
-                if (!found) {
-                    xlActionBusy = NO;
-                    XLShowStatusText(@"无", 4.0);
-                    XLScheduleNextBackSwipe();
-                    return;
-                }
-
-                double tapX = 0.0;
-                double tapY = 0.0;
-                if (detectedPoint.x > 0.0 && detectedPoint.y > 0.0) {
-                    tapX = MIN(MAX(detectedPoint.x + XLRandomCoordinate(-0.006, 0.006),
-                                   XLBackTapMinimumX), XLBackTapMaximumX);
-                    tapY = MIN(MAX(detectedPoint.y + XLRandomCoordinate(-0.005, 0.005),
-                                   XLBackTapMinimumY), XLBackTapMaximumY);
-                } else {
-                    tapX = XLRandomCoordinate(XLBackTapMinimumX, XLBackTapMaximumX);
-                    tapY = XLRandomCoordinate(XLBackTapMinimumY, XLBackTapMaximumY);
-                }
-                if (!xlSender) xlSender = [XLHIDSender new];
-                NSLog(@"[XingLanSwipe] cropped back confirmed; HID tap at %.4fx%.4f (detected %.4fx%.4f)",
-                      tapX, tapY, detectedPoint.x, detectedPoint.y);
-                [xlSender performTapAtNormalizedX:tapX y:tapY
-                                       completion:^(BOOL success) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        if (generation != xlRunGeneration) return;
-                        xlActionBusy = NO;
-                        if (success) {
-                            xlLastGestureEndTime = XLMonotonicNow();
-                        }
-                        XLShowStatusText(success ? @"识✓" : @"点×", 4.0);
-                        NSLog(@"[XingLanSwipe] cropped back tap %@",
-                              success ? @"success" : @"failed");
-                        if (xlRunning) XLScheduleNextBackSwipe();
-                    });
-                }];
-            });
-        }
-    });
+    XLRunBackLoopStep(generation, 0);
 }
 
 static void XLScheduleSwipeAfterDelay(uint32_t delay) {

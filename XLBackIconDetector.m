@@ -2,6 +2,7 @@
 #import <dlfcn.h>
 #import <math.h>
 #import <stdlib.h>
+#import <string.h>
 
 typedef CFTypeRef (*XLCreateScreenImageFn)(void);
 
@@ -11,6 +12,14 @@ static const double XLBackRegionMinimumX = 0.036;
 static const double XLBackRegionMaximumX = 0.092;
 static const double XLBackRegionMinimumY = 0.942;
 static const double XLBackRegionMaximumY = 0.982;
+
+// Wider bottom-bar strip used to verify whether Baidu Lite has returned to
+// the main Video feed (solid bright "视频" tab on pure black bar) while also
+// containing the exact bottom-left back-chevron region in one single capture.
+static const double XLBottomBarMinimumX = 0.036;
+static const double XLBottomBarMaximumX = 0.360;
+static const double XLBottomBarMinimumY = 0.935;
+static const double XLBottomBarMaximumY = 0.985;
 
 static void XLSetDetectorError(NSError **error, NSInteger code, NSString *message) {
     if (!error) return;
@@ -144,86 +153,10 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
     return 0.55 * strengthScore + 0.45 * coverageScore;
 }
 
-@implementation XLBackIconDetector
-
-- (UIImage *)captureBackRegionWithError:(NSError **)error {
-    NSAssert(NSThread.isMainThread, @"capture must run on the main thread");
-    XLCreateScreenImageFn function = XLScreenCaptureFunction();
-    if (!function) {
-        XLSetDetectorError(error, 1, @"screen capture function unavailable");
-        return nil;
-    }
-    // _UICreateScreenUIImage follows the Create rule and returns a +1 retained
-    // UIImage. Transfer ownership to ARC via CFBridgingRelease so the full
-    // screen bitmap is released immediately after cropping.
-    CFTypeRef rawScreenImage = function();
-    UIImage *fullScreenImage = rawScreenImage ? CFBridgingRelease(rawScreenImage) : nil;
-    if (![fullScreenImage isKindOfClass:UIImage.class] ||
-        !fullScreenImage.CGImage || fullScreenImage.size.width <= 0.0 ||
-        fullScreenImage.size.height <= 0.0) {
-        fullScreenImage = nil;
-        XLSetDetectorError(error, 2, @"screen capture returned no image");
-        return nil;
-    }
-
-    CGSize fullSize = fullScreenImage.size;
-    CGRect cropRect = CGRectMake(
-        fullSize.width * XLBackRegionMinimumX,
-        fullSize.height * XLBackRegionMinimumY,
-        fullSize.width * (XLBackRegionMaximumX - XLBackRegionMinimumX),
-        fullSize.height * (XLBackRegionMaximumY - XLBackRegionMinimumY));
-    cropRect = CGRectIntersection((CGRect){CGPointZero, fullSize}, cropRect);
-    if (CGRectIsEmpty(cropRect)) {
-        fullScreenImage = nil;
-        XLSetDetectorError(error, 3, @"back region is outside screen bounds");
-        return nil;
-    }
-
-    CGFloat sourceScale = fullScreenImage.scale > 0.0 ? fullScreenImage.scale : 1.0;
-    UIGraphicsBeginImageContextWithOptions(cropRect.size, YES, sourceScale);
-    [fullScreenImage drawAtPoint:CGPointMake(-cropRect.origin.x,
-                                              -cropRect.origin.y)];
-    UIImage *croppedImage = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-
-    // The cropped context owns its small bitmap. Drop the full-screen object
-    // before returning so it never crosses onto the matching queue.
-    fullScreenImage = nil;
-    if (!croppedImage.CGImage) {
-        XLSetDetectorError(error, 4, @"could not crop back region");
-        return nil;
-    }
-    return croppedImage;
-}
-
-- (double)matchScoreForBackRegion:(UIImage *)backRegion
-                            error:(NSError **)error {
-    return [self matchScoreForBackRegion:backRegion normalizedPoint:NULL error:error];
-}
-
-- (double)matchScoreForBackRegion:(UIImage *)backRegion
-                  normalizedPoint:(nullable CGPoint *)normalizedPoint
-                            error:(NSError **)error {
-    CGImageRef regionImage = backRegion.CGImage;
-    if (!regionImage) {
-        XLSetDetectorError(error, 5, @"back region image unavailable");
-        return -1.0;
-    }
-
-    size_t regionWidth = CGImageGetWidth(regionImage);
-    size_t regionHeight = CGImageGetHeight(regionImage);
-    if (regionWidth < 24 || regionHeight < 32) {
-        XLSetDetectorError(error, 6, @"back region is too small");
-        return -1.0;
-    }
-
-    uint8_t *regionPixels = XLCreateGrayscalePixels(
-        regionImage, regionWidth, regionHeight);
-    if (!regionPixels) {
-        XLSetDetectorError(error, 7, @"could not prepare grayscale region");
-        return -1.0;
-    }
-
+static double XLSearchChevronInGrayscale(const uint8_t *regionPixels,
+                                         size_t regionWidth,
+                                         size_t regionHeight,
+                                         CGPoint *normalizedPoint) {
     double widthScale = (double)regionWidth / 42.0;
     double heightScale = (double)regionHeight / 53.0;
     double bestScore = 0.0;
@@ -262,7 +195,6 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
         }
     }
 
-    free(regionPixels);
     if (normalizedPoint && bestWidth > 0 && bestHeight > 0) {
         double centerInRegionX = ((double)bestX + (double)bestWidth * 0.5) / (double)regionWidth;
         double centerInRegionY = (double)bestY / (double)regionHeight;
@@ -275,6 +207,224 @@ static double XLChevronScoreAt(const uint8_t *pixels, size_t width, size_t heigh
           bestScore, (long)bestX, (long)bestY, (long)bestWidth,
           (long)bestHeight, regionWidth, regionHeight);
     return bestScore;
+}
+
+static void XLRegionStats(const uint8_t *pixels, size_t barWidth, size_t barHeight,
+                          double minX, double maxX, double minY, double maxY,
+                          uint8_t brightThreshold,
+                          double *brightRatioOut, double *avgLumOut) {
+    double spanX = XLBottomBarMaximumX - XLBottomBarMinimumX;
+    double spanY = XLBottomBarMaximumY - XLBottomBarMinimumY;
+    NSInteger x0 = MAX(0, (NSInteger)floor(((minX - XLBottomBarMinimumX) / spanX) * (double)barWidth));
+    NSInteger x1 = MIN((NSInteger)barWidth, (NSInteger)ceil(((maxX - XLBottomBarMinimumX) / spanX) * (double)barWidth));
+    NSInteger y0 = MAX(0, (NSInteger)floor(((minY - XLBottomBarMinimumY) / spanY) * (double)barHeight));
+    NSInteger y1 = MIN((NSInteger)barHeight, (NSInteger)ceil(((maxY - XLBottomBarMinimumY) / spanY) * (double)barHeight));
+    if (x1 <= x0 || y1 <= y0) {
+        if (brightRatioOut) *brightRatioOut = 0.0;
+        if (avgLumOut) *avgLumOut = 0.0;
+        return;
+    }
+    double sum = 0.0;
+    NSUInteger bright = 0;
+    NSUInteger total = 0;
+    for (NSInteger y = y0; y < y1; y++) {
+        const uint8_t *row = pixels + (size_t)y * barWidth;
+        for (NSInteger x = x0; x < x1; x++) {
+            uint8_t v = row[(size_t)x];
+            sum += (double)v;
+            if (v >= brightThreshold) bright++;
+            total++;
+        }
+    }
+    if (brightRatioOut) *brightRatioOut = total > 0 ? (double)bright / (double)total : 0.0;
+    if (avgLumOut) *avgLumOut = total > 0 ? sum / (double)total : 0.0;
+}
+
+@implementation XLBackIconDetector
+
+- (UIImage *)captureNormalizedMinX:(double)minX maxX:(double)maxX
+                              minY:(double)minY maxY:(double)maxY
+                             error:(NSError **)error {
+    NSAssert(NSThread.isMainThread, @"capture must run on the main thread");
+    XLCreateScreenImageFn function = XLScreenCaptureFunction();
+    if (!function) {
+        XLSetDetectorError(error, 1, @"screen capture function unavailable");
+        return nil;
+    }
+    // _UICreateScreenUIImage follows the Create rule and returns a +1 retained
+    // UIImage. Transfer ownership to ARC via CFBridgingRelease so the full
+    // screen bitmap is released immediately after cropping.
+    CFTypeRef rawScreenImage = function();
+    UIImage *fullScreenImage = rawScreenImage ? CFBridgingRelease(rawScreenImage) : nil;
+    if (![fullScreenImage isKindOfClass:UIImage.class] ||
+        !fullScreenImage.CGImage || fullScreenImage.size.width <= 0.0 ||
+        fullScreenImage.size.height <= 0.0) {
+        fullScreenImage = nil;
+        XLSetDetectorError(error, 2, @"screen capture returned no image");
+        return nil;
+    }
+
+    CGSize fullSize = fullScreenImage.size;
+    CGRect cropRect = CGRectMake(
+        fullSize.width * minX,
+        fullSize.height * minY,
+        fullSize.width * (maxX - minX),
+        fullSize.height * (maxY - minY));
+    cropRect = CGRectIntersection((CGRect){CGPointZero, fullSize}, cropRect);
+    if (CGRectIsEmpty(cropRect)) {
+        fullScreenImage = nil;
+        XLSetDetectorError(error, 3, @"capture region is outside screen bounds");
+        return nil;
+    }
+
+    CGFloat sourceScale = fullScreenImage.scale > 0.0 ? fullScreenImage.scale : 1.0;
+    UIGraphicsBeginImageContextWithOptions(cropRect.size, YES, sourceScale);
+    [fullScreenImage drawAtPoint:CGPointMake(-cropRect.origin.x,
+                                              -cropRect.origin.y)];
+    UIImage *croppedImage = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+
+    // The cropped context owns its small bitmap. Drop the full-screen object
+    // before returning so it never crosses onto the matching queue.
+    fullScreenImage = nil;
+    if (!croppedImage.CGImage) {
+        XLSetDetectorError(error, 4, @"could not crop capture region");
+        return nil;
+    }
+    return croppedImage;
+}
+
+- (UIImage *)captureBackRegionWithError:(NSError **)error {
+    return [self captureNormalizedMinX:XLBackRegionMinimumX
+                                  maxX:XLBackRegionMaximumX
+                                  minY:XLBackRegionMinimumY
+                                  maxY:XLBackRegionMaximumY
+                                 error:error];
+}
+
+- (UIImage *)captureBottomBarWithError:(NSError **)error {
+    return [self captureNormalizedMinX:XLBottomBarMinimumX
+                                  maxX:XLBottomBarMaximumX
+                                  minY:XLBottomBarMinimumY
+                                  maxY:XLBottomBarMaximumY
+                                 error:error];
+}
+
+- (double)matchScoreForBackRegion:(UIImage *)backRegion
+                            error:(NSError **)error {
+    return [self matchScoreForBackRegion:backRegion normalizedPoint:NULL error:error];
+}
+
+- (double)matchScoreForBackRegion:(UIImage *)backRegion
+                  normalizedPoint:(nullable CGPoint *)normalizedPoint
+                            error:(NSError **)error {
+    CGImageRef regionImage = backRegion.CGImage;
+    if (!regionImage) {
+        XLSetDetectorError(error, 5, @"back region image unavailable");
+        return -1.0;
+    }
+
+    size_t regionWidth = CGImageGetWidth(regionImage);
+    size_t regionHeight = CGImageGetHeight(regionImage);
+    if (regionWidth < 24 || regionHeight < 32) {
+        XLSetDetectorError(error, 6, @"back region is too small");
+        return -1.0;
+    }
+
+    uint8_t *regionPixels = XLCreateGrayscalePixels(
+        regionImage, regionWidth, regionHeight);
+    if (!regionPixels) {
+        XLSetDetectorError(error, 7, @"could not prepare grayscale region");
+        return -1.0;
+    }
+
+    double bestScore = XLSearchChevronInGrayscale(
+        regionPixels, regionWidth, regionHeight, normalizedPoint);
+    free(regionPixels);
+    return bestScore;
+}
+
+- (BOOL)analyzeBottomBar:(UIImage *)bottomBar
+                  result:(XLBottomBarAnalysis *)result
+                   error:(NSError **)error {
+    if (!result) {
+        XLSetDetectorError(error, 8, @"analysis output unavailable");
+        return NO;
+    }
+    memset(result, 0, sizeof(*result));
+
+    CGImageRef barImage = bottomBar.CGImage;
+    if (!barImage) {
+        XLSetDetectorError(error, 5, @"bottom bar image unavailable");
+        return NO;
+    }
+
+    size_t barWidth = CGImageGetWidth(barImage);
+    size_t barHeight = CGImageGetHeight(barImage);
+    if (barWidth < 120 || barHeight < 32) {
+        XLSetDetectorError(error, 6, @"bottom bar region is too small");
+        return NO;
+    }
+
+    uint8_t *barPixels = XLCreateGrayscalePixels(barImage, barWidth, barHeight);
+    if (!barPixels) {
+        XLSetDetectorError(error, 7, @"could not prepare grayscale bottom bar");
+        return NO;
+    }
+
+    // 1. Check whether the bottom bar matches Baidu Lite's target Video Home
+    //    tab: solid bright white "视频" tab icon + pure black tab-bar gap +
+    //    no bright chevron at bottom-left.
+    double videoTabBright = 0.0;
+    double gapAvgLum = 0.0;
+    double leftChevBright = 0.0;
+    XLRegionStats(barPixels, barWidth, barHeight,
+                  0.260, 0.340, 0.935, 0.975, 180, &videoTabBright, NULL);
+    XLRegionStats(barPixels, barWidth, barHeight,
+                  0.190, 0.250, 0.945, 0.980, 180, NULL, &gapAvgLum);
+    XLRegionStats(barPixels, barWidth, barHeight,
+                  0.045, 0.088, 0.945, 0.982, 150, &leftChevBright, NULL);
+
+    result->videoTabBrightRatio = videoTabBright;
+    result->gapAverageLuminance = gapAvgLum;
+    result->chevronBrightRatio = leftChevBright;
+    result->isVideoHomePage =
+        (videoTabBright >= 0.16 && gapAvgLum <= 18.0 && leftChevBright <= 0.03);
+
+    // 2. Only run Sobel chevron detection when NOT already on Video Home.
+    if (!result->isVideoHomePage) {
+        double spanX = XLBottomBarMaximumX - XLBottomBarMinimumX;
+        double spanY = XLBottomBarMaximumY - XLBottomBarMinimumY;
+        size_t subX0 = (size_t)MAX(0, (NSInteger)lround(((XLBackRegionMinimumX - XLBottomBarMinimumX) / spanX) * (double)barWidth));
+        size_t subX1 = (size_t)MIN((NSInteger)barWidth, (NSInteger)lround(((XLBackRegionMaximumX - XLBottomBarMinimumX) / spanX) * (double)barWidth));
+        size_t subY0 = (size_t)MAX(0, (NSInteger)lround(((XLBackRegionMinimumY - XLBottomBarMinimumY) / spanY) * (double)barHeight));
+        size_t subY1 = (size_t)MIN((NSInteger)barHeight, (NSInteger)lround(((XLBackRegionMaximumY - XLBottomBarMinimumY) / spanY) * (double)barHeight));
+        if (subX1 > subX0 && subY1 > subY0) {
+            size_t subW = subX1 - subX0;
+            size_t subH = subY1 - subY0;
+            if (subW >= 24 && subH >= 32) {
+                uint8_t *subPixels = malloc(subW * subH);
+                if (subPixels) {
+                    for (size_t row = 0; row < subH; row++) {
+                        memcpy(subPixels + row * subW,
+                               barPixels + (subY0 + row) * barWidth + subX0,
+                               subW);
+                    }
+                    CGPoint pt = CGPointZero;
+                    result->chevronScore = XLSearchChevronInGrayscale(
+                        subPixels, subW, subH, &pt);
+                    result->chevronPoint = pt;
+                    free(subPixels);
+                }
+            }
+        }
+    }
+
+    free(barPixels);
+    NSLog(@"[XingLanSwipe] bottom-bar home=%d videoBright=%.3f gapLum=%.1f chevBright=%.3f chevScore=%.4f",
+          result->isVideoHomePage, videoTabBright, gapAvgLum, leftChevBright,
+          result->chevronScore);
+    return YES;
 }
 
 @end
